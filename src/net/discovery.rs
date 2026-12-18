@@ -1,10 +1,24 @@
-use std::net::UdpSocket;
-use std::time::Duration;
+use std::net::{UdpSocket, IpAddr};
+use std:: collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::thread;
 
 const PORT: u16 = 8015;
 
-pub fn listner(my_id: String) {
+pub struct Peer {
+
+    pub username: String,
+    pub ip: IpAddr,
+    pub tcp_port: u16,
+    pub last_seen: Instant,
+
+}
+
+pub type PeerTable = Arc<Mutex<HashMap<String, Peer>>>;
+
+
+pub fn listener(my_id: String, table: PeerTable) {
     let socket = UdpSocket::bind(("0.0.0.0", PORT)).expect("Binding Failed");
     let mut buf = [0u8; 512];
 
@@ -29,8 +43,21 @@ pub fn listner(my_id: String) {
 
         let tcp_port: u16 = match parts[2].parse(){
             Ok(p) => p,
-            Err(e) => continue
+            Err(_e) => continue
         };
+
+        let id = String::from(parts[0]);
+
+        let peer = Peer {
+            username: String::from(parts[1]), 
+            ip: src.ip(),
+            tcp_port: tcp_port, 
+            last_seen: Instant::now(),
+        };
+
+        table.lock().unwrap().insert(id, peer);
+
+
 
     }
 }
@@ -38,19 +65,38 @@ pub fn listner(my_id: String) {
 
 pub fn ping(id: String, username: String, tcp_port: u16){
 
-    let socket = UdpSocket::bind("0.0.0.0:7878").expect("Binding Failed");
+    let socket = UdpSocket::bind("0.0.0.0:").expect("Binding Failed");
     socket.set_broadcast(true).expect("Broadcast failed");
 
     let message = format!("{id}|{username}|{tcp_port}");
     let target = format!("255.255.255.255:{PORT}");
 
     loop{
-        if let Err(e) = socket.send_to(message.as_bytes(), &target){
+        if let Err(_e) = socket.send_to(message.as_bytes(), &target){
             eprintln!("Error Sending");
 
         }
         thread::sleep(Duration::from_secs(3));
     }
+}
+
+pub fn cleaning (table: PeerTable){
+
+    loop{
+        thread::sleep(Duration::from_secs(2));
+
+        table.lock().unwrap().retain(|_id, peer|{
+
+            peer.last_seen.elapsed() < Duration::from_secs(15)
+
+        });
+
+        let count = table.lock().unwrap().len();
+        println!("peers: {count}");
+
+    }
 
 }
+
+
 
