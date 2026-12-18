@@ -66,7 +66,7 @@ pub fn ping(id: String, username: String, tcp_port: u16) {
     socket.set_broadcast(true).expect("Broadcast failed");
 
     let message = format!("{id}|{username}|{tcp_port}");
-    let target = format!("192.168.1.255:{PORT}");
+    let target = format!("255.255.255.255:{PORT}");
 
     loop {
         match socket.send_to(message.as_bytes(), &target) {
