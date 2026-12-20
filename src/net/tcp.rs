@@ -37,7 +37,7 @@ pub fn client_handle(stream: TcpStream, table: PeerTable){
 
     for line in reader.lines(){
         match line{
-            Ok (line)=> println!("From {}: {}", name, line),
+            Ok (line)=> println!("From {}: {}\n>", name, line),
             Err(_) => break,
             
         }
