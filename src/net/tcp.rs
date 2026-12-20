@@ -1,8 +1,7 @@
 use crate::TCP_PORT;
 use crate::net::discovery::PeerTable;
 use std::net::{TcpListener, TcpStream, IpAddr};
-use std::io::Write;
-use std::io:: {BufRead, BufReader};
+use std::io:: {self, BufRead, BufReader, Write};
 use std::thread;
 
 
@@ -37,9 +36,12 @@ pub fn client_handle(stream: TcpStream, table: PeerTable){
 
     for line in reader.lines(){
         match line{
-            Ok (line)=> println!("From {}: {}\n>", name, line),
+            Ok(line) => {
+                print!("\r\x1b[2K{name}: {line}\n> ");
+                io::stdout().flush().unwrap();
+            }
             Err(_) => break,
-            
+
         }
 
     }
