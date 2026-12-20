@@ -1,12 +1,14 @@
 
 mod net;
-use net::discovery::{listener, ping, PeerTable};
+pub mod config;
+
+use config::{UDP_PORT, TCP_PORT};
+use net::tcp::{tcp_listener, client_handle};
+use net::discovery::{listener, ping, PeerTable, cleaning};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use crate::net::discovery::cleaning;
 
 fn main(){
 
@@ -21,10 +23,14 @@ fn main(){
     let cleaning_peers = peers.clone();
 
     let l = thread::spawn(move || listener(listener_id, listner));
-    let a = thread::spawn(move || ping(id, username, 7878));
+    let a = thread::spawn(move || ping(id, username));
     let c = thread::spawn(move|| cleaning(cleaning_peers));
+
+    let t = thread::spawn(move || tcp_listener());
 
     l.join().unwrap();
     a.join().unwrap();
     c.join().unwrap();
+
+    t.join().unwrap();
 }
