@@ -3,7 +3,7 @@ use std:: collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::thread;
-use crate::config::{UDP_PORT,TCP_PORT};
+use crate::config::{UDP_PORT};
 
 
 pub struct Peer {
@@ -62,10 +62,7 @@ pub fn ping(id: String, username: String) {
     let target = format!("255.255.255.255:{UDP_PORT}");
 
     loop {
-        match socket.send_to(message.as_bytes(), &target) {
-            Ok(n) => println!("[ping] sent {n} bytes to {target}: {message}"),
-            Err(e) => eprintln!("[ping] send error: {e}"),
-        }
+        let _ = socket.send_to(message.as_bytes(), &target);
         thread::sleep(Duration::from_secs(3));
     }
 }
@@ -81,18 +78,7 @@ pub fn cleaning (table: PeerTable){
 
         });
 
-        let summary: Vec<String> = table
-            .lock()
-            .unwrap()
-            .values()
-            .map(|p| format!("{} @ {}:{}", p.username, p.ip, TCP_PORT))
-            .collect();
-
-        println!("peers: {:?}", summary);
-
-
     }
-
 }
 
 
