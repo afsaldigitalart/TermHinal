@@ -1,7 +1,8 @@
-use std::net::{UdpSocket, IpAddr};
+use std::net::{UdpSocket, IpAddr, Ipv4Addr};
 use std:: collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use if_addrs::{get_if_addrs, IfAddr};
 use std::thread;
 use crate::config::{UDP_PORT};
 
@@ -59,10 +60,14 @@ pub fn ping(id: String, username: String) {
     socket.set_broadcast(true).expect("Broadcast failed");
 
     let message = format!("{id}|{username}");
-    let target = format!("255.255.255.255:{UDP_PORT}");
 
     loop {
-        let _ = socket.send_to(message.as_bytes(), &target);
+        for addr in broadcast_targets() {
+            let target = format!("{addr}:{UDP_PORT}");
+            if let Err(e) = socket.send_to(message.as_bytes(), &target) {
+                eprintln!("[ping] send to {target} failed: {e}");
+            }
+        }
         thread::sleep(Duration::from_secs(3));
     }
 }
@@ -79,6 +84,35 @@ pub fn cleaning (table: PeerTable){
         });
 
     }
+}
+
+fn broadcast_targets() -> Vec<Ipv4Addr> {
+    let mut targets = Vec::new();
+
+    let Ok(interfaces) = get_if_addrs() else {
+        return vec![Ipv4Addr::BROADCAST];
+    };
+
+    for iface in interfaces {
+        if iface.is_loopback() {
+            continue;
+        }
+
+        if let IfAddr::V4(v4) = iface.addr {
+            let addr = v4.broadcast.unwrap_or_else(|| {
+                Ipv4Addr::from(u32::from(v4.ip) | !u32::from(v4.netmask))
+            });
+
+            if !targets.contains(&addr) {
+                targets.push(addr);
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        targets.push(Ipv4Addr::BROADCAST);
+    }
+    targets
 }
 
 

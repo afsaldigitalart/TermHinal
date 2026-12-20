@@ -3,7 +3,7 @@ mod net;
 pub mod config;
 
 use config::{TCP_PORT};
-use std::io::{self, BufRead};
+use std::io::{self, Write};
 use std::net::IpAddr;
 use net::tcp::{tcp_listener, send_message};
 use net::discovery::{listener, ping, PeerTable, cleaning};
@@ -12,11 +12,39 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+
+fn print_help(){
+    println!("/msg\t Sends Message");
+    println!("/peers\t List All Online People");
+    println!("/quit\t Stop the App");
+    println!("/help\t Prints This");
+}   
+
+fn ask_username() -> String {
+    loop {
+        print!("Choose a username: ");
+        io::stdout().flush().unwrap();
+
+        let mut input = String::new();
+        match io::stdin().read_line(&mut input) {
+            Ok(0) | Err(_) => std::process::exit(0),
+            Ok(_) => {}
+        }
+
+        let name = input.trim();
+        if name.is_empty() || name.contains(' ') || name.contains('|') || name.len() > 20 {
+            println!("Invalid name: 1-20 characters, no spaces, no '|'.");
+            continue;
+        }
+
+        return name.to_string();
+    }
+}
 fn main(){
 
     let peers: PeerTable = Arc::new(Mutex::new(HashMap::new()));
     
-    let username = std::env::args().nth(1).unwrap_or_else(|| "anon".to_string());
+    let username = std::env::args().nth(1).unwrap_or_else(ask_username);
 
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -33,12 +61,21 @@ fn main(){
 
     let _t = thread::spawn(move || tcp_listener(tcp_peers));
 
-    for line in io::stdin().lock().lines(){
+    loop {
 
-        let Ok(line) = line else {
-            break;
-        };
+        print!("> ");
+        io::stdout().flush().unwrap();
 
+        let mut input = String::new();
+        match io::stdin().read_line(&mut input) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+
+        let line = input.trim();
+        if line.is_empty() {
+            continue;
+        }
 
         let mut parts = line.splitn(3, ' ');
         
@@ -89,7 +126,18 @@ fn main(){
                     }
                 }
             }
-            _ => println!("Only /msg and /peers works"),   
+
+            Some("/help") => {
+                print_help();
+            }
+
+            Some ("/quit") => {
+
+                println!("Bye!!");
+                break;
+            }
+
+            _ => print_help(),   
         }
     }
 }
