@@ -376,13 +376,3 @@ The main learning objectives behind the project include:
 -   GitHub: [@afsaldigitalart](https://github.com/afsaldigitalart)
 -   Project: [TermHinal](https://github.com/afsaldigitalart/TermHinal)
 
-------------------------------------------------------------------------
-
-```{=html}
-<p align="center">
-```
-`<b>`{=html}Built with Rust 🦀`</b>`{=html}`<br>`{=html} Exploring
-networking, concurrency, and peer-to-peer communication.
-```{=html}
-</p>
-```
