@@ -2,7 +2,7 @@ use crate::TCP_PORT;
 use crate::events::Event;
 use crate::net::discovery::PeerTable;
 use std::net::{TcpListener, TcpStream, IpAddr};
-use std::io:: {self, BufRead, BufReader, Write};
+use std::io:: {BufRead, BufReader, Write};
 use std::sync::mpsc::Sender;
 use std::thread;
 

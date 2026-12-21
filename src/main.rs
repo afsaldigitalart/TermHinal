@@ -64,10 +64,10 @@ fn main(){
     for event in rx {
         match event {
             Event::PeerOnline { name, ip } => {
-                show(&format!("{name} is online ({ip})"))
+                show(&format!("{name} is Online! ({ip})"))
             }
             Event::PeerOffline { name } => {
-                show(&format!("{name} is offline"))
+                show(&format!("{name} is Offline"))
             }
             Event::MessageReceived { from, msg } => {
                 show(&format!("{from}: {msg}"));
@@ -128,7 +128,7 @@ fn main(){
                 match target_ip {
                     Some(ip) => {
                         if let Err(e) = send_message(ip, text){
-                            println!("Sendinf Failed: {e}");
+                            println!("Sending Failed: {e}");
                         }
                     }
 

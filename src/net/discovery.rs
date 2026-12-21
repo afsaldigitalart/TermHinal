@@ -57,7 +57,7 @@ pub fn listener(my_id: String, table: PeerTable, tx: Sender<Event>) {
         let old = table.lock().unwrap().insert(id,  peer);
 
         if old.is_none(){
-            Event::PeerOnline { name: name, ip: ip };
+            let _ = tx.send(Event::PeerOnline { name: name, ip: ip });
         }
 
     }
