@@ -1,9 +1,12 @@
 use std::net::{UdpSocket, IpAddr, Ipv4Addr};
 use std:: collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use if_addrs::{get_if_addrs, IfAddr};
-use std::thread;
+use std::{thread, vec};
+
+use crate::Event;
 use crate::config::{UDP_PORT};
 
 
@@ -18,7 +21,7 @@ pub struct Peer {
 pub type PeerTable = Arc<Mutex<HashMap<String, Peer>>>;
 
 
-pub fn listener(my_id: String, table: PeerTable) {
+pub fn listener(my_id: String, table: PeerTable, tx: Sender<Event>) {
     let socket = UdpSocket::bind(("0.0.0.0", UDP_PORT)).expect("Binding Failed");
     let mut buf = [0u8; 512];
 
@@ -49,7 +52,13 @@ pub fn listener(my_id: String, table: PeerTable) {
             last_seen: Instant::now(),
         };
 
-        table.lock().unwrap().insert(id, peer);
+        let name = peer.username.clone();
+        let ip = peer.ip;
+        let old = table.lock().unwrap().insert(id,  peer);
+
+        if old.is_none(){
+            Event::PeerOnline { name: name, ip: ip };
+        }
 
     }
 }
@@ -72,17 +81,25 @@ pub fn ping(id: String, username: String) {
     }
 }
 
-pub fn cleaning (table: PeerTable){
-
-    loop{
-
+pub fn cleaning(table: PeerTable, tx: Sender<Event>) {
+    loop {
         thread::sleep(Duration::from_secs(2));
-        table.lock().unwrap().retain(|_id, peer|{
 
-            peer.last_seen.elapsed() < Duration::from_secs(15)
+        let mut expired: Vec<String> = Vec::new();
 
-        });
+        {
+            table.lock().unwrap().retain(|_id, peer| {
+                let alive = peer.last_seen.elapsed() < Duration::from_secs(10);
+                if !alive {
+                    expired.push(peer.username.clone());
+                }
+                alive
+            });
+        }
 
+        for name in expired {
+            let _ = tx.send(Event::PeerOffline { name });
+        }
     }
 }
 

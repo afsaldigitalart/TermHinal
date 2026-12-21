@@ -1,16 +1,19 @@
 
 mod net;
 pub mod config;
+mod events;
 
+use events::Event;
 use config::{TCP_PORT};
 use std::io::{self, Write};
 use std::net::IpAddr;
 use net::tcp::{tcp_listener, send_message};
 use net::discovery::{listener, ping, PeerTable, cleaning};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+
 
 
 fn print_help(){
@@ -19,6 +22,11 @@ fn print_help(){
     println!("/quit\t Stop the App");
     println!("/help\t Prints This");
 }   
+
+fn show(text: &str) {
+    print!("\r\x1b[2K{text}\n> ");
+    io::stdout().flush().unwrap();
+}
 
 fn ask_username() -> String {
     loop {
@@ -50,16 +58,38 @@ fn main(){
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let id = format!("{}-{}", std::process::id(), nanos);
 
+    let (tx, rx) = mpsc::channel::<Event>();
+
+    thread::spawn(move || {
+    for event in rx {
+        match event {
+            Event::PeerOnline { name, ip } => {
+                show(&format!("{name} is online ({ip})"))
+            }
+            Event::PeerOffline { name } => {
+                show(&format!("{name} is offline"))
+            }
+            Event::MessageReceived { from, msg } => {
+                show(&format!("{from}: {msg}"));
+            }
+        }
+    }
+    });
+
     let listner = peers.clone();
     let listener_id = id.clone();
     let cleaning_peers = peers.clone();
     let tcp_peers = peers.clone();
+    
+    let tcp_tx = tx.clone();
+    let udp_tx = tx.clone();
+    let cleaning_tx = tx.clone();
 
-    let _l = thread::spawn(move || listener(listener_id, listner));
+    let _l = thread::spawn(move || listener(listener_id, listner, udp_tx));
     let _a = thread::spawn(move || ping(id, username));
-    let _c = thread::spawn(move|| cleaning(cleaning_peers));
+    let _c = thread::spawn(move|| cleaning(cleaning_peers, cleaning_tx));
 
-    let _t = thread::spawn(move || tcp_listener(tcp_peers));
+    let _t = thread::spawn(move || tcp_listener(tcp_peers, tcp_tx));
 
     loop {
 

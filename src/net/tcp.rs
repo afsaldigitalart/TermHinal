@@ -1,11 +1,13 @@
 use crate::TCP_PORT;
+use crate::events::Event;
 use crate::net::discovery::PeerTable;
 use std::net::{TcpListener, TcpStream, IpAddr};
 use std::io:: {self, BufRead, BufReader, Write};
+use std::sync::mpsc::Sender;
 use std::thread;
 
 
-pub fn tcp_listener(table: PeerTable){
+pub fn tcp_listener(table: PeerTable, tx: Sender<Event>){
     let listener = TcpListener::bind(format!("0.0.0.0:{TCP_PORT}"))
         .expect("Failed TCP Binding");
 
@@ -14,14 +16,15 @@ pub fn tcp_listener(table: PeerTable){
 
             Ok(stream) => {
                 let p_table = table.clone();
-                thread::spawn(move || client_handle(stream, p_table));
+                let c_tx = tx.clone();
+                thread::spawn(move || client_handle(stream, p_table, c_tx));
             }     
             Err(e)=> eprintln!("[tcp] accept error: {e}"),     
         }
     }
 }
 
-pub fn client_handle(stream: TcpStream, table: PeerTable){
+pub fn client_handle(stream: TcpStream, table: PeerTable, tx: Sender<Event>){
 
     let Ok(peer_addr) = stream.peer_addr() else { return; };
     let name: String = table    
@@ -37,8 +40,7 @@ pub fn client_handle(stream: TcpStream, table: PeerTable){
     for line in reader.lines(){
         match line{
             Ok(line) => {
-                print!("\r\x1b[2K{name}: {line}\n> ");
-                io::stdout().flush().unwrap();
+                let _ = tx.send(Event::MessageReceived { from: name.clone(), msg: line });
             }
             Err(_) => break,
 
