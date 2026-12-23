@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 if-addrs = "0.16.0"
+ratatui = "0.30.2"
