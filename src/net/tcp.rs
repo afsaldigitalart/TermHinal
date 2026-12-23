@@ -1,10 +1,11 @@
-use crate::TCP_PORT;
+use crate::config::TCP_PORT;
 use crate::events::Event;
 use crate::net::discovery::PeerTable;
-use std::net::{TcpListener, TcpStream, IpAddr};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::io:: {BufRead, BufReader, Write};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::Duration;
 
 
 pub fn tcp_listener(table: PeerTable, tx: Sender<Event>){
@@ -50,7 +51,7 @@ pub fn client_handle(stream: TcpStream, table: PeerTable, tx: Sender<Event>){
 }
 
 pub fn send_message(ip: IpAddr, text: &str) -> std::io::Result<()> {
-    let mut stream = TcpStream::connect((ip, TCP_PORT))?;
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::new(ip, TCP_PORT), Duration::from_secs(3))?;
     writeln!(stream, "{text}")?;
     Ok(())
 }
