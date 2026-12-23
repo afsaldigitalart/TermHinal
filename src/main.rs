@@ -38,10 +38,6 @@ fn main() {
                     }
                     net_started = true;
 
-                    // TODO (Step 1): Start the 4 networking threads here using `id`, `username`,
-                    // `peers`, and clones of `cmd_event_tx`.
-                    // (listener, ping, cleaning, tcp_listener)
-
                     let udp_tx = tx.clone();
                     let tcp_tx = tx.clone();
                     let ping_tx = tx.clone();
