@@ -6,5 +6,6 @@ pub enum Event {
     PeerOffline { name: String },
     MessageReceived { from: String, msg: String },
     System { text: String },
+    GroupMessageReceived {group: String,from: String, msg: String},
 }
 

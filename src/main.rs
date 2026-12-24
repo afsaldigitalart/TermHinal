@@ -3,20 +3,28 @@ pub mod config;
 mod events;
 mod ui;
 
+
 use events::Event;
 use ui::UiCommand;
 use net::tcp::tcp_listener;
 use net::discovery::{listener, ping, PeerTable, cleaning};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::net::discovery::MyGroups;
 use crate::net::tcp;
+use crate::net::protocol::WireMessage;
+
 
 fn main() {
+
+    
     let peers: PeerTable = Arc::new(Mutex::new(HashMap::new()));
+
+    let my_groups: MyGroups = Arc::new(Mutex::new(HashSet::new()));
     let initial_username = std::env::args().nth(1);
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -26,7 +34,7 @@ fn main() {
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
 
     let cmd_event_tx = tx.clone();
-
+    
     let _cmd = thread::spawn(move || {
         let mut net_started = false;
 
@@ -34,13 +42,10 @@ fn main() {
             match cmd {
                 UiCommand::SetUsername { username } => {
                     if net_started {
+
                         continue;
                     }
                     net_started = true;
-
-                    // TODO (Step 1): Start the 4 networking threads here using `id`, `username`,
-                    // `peers`, and clones of `cmd_event_tx`.
-                    // (listener, ping, cleaning, tcp_listener)
 
                     let udp_tx = tx.clone();
                     let tcp_tx = tx.clone();
@@ -53,11 +58,14 @@ fn main() {
                     let listener_peer = peers.clone();
                     let cleaning_peer = peers.clone();
                     let tcp_peer = peers.clone();
+
+                    let ping_group = my_groups.clone();
+                    let tcp_listener_group = my_groups.clone();
                 
                     thread::spawn(move || listener(listener_id, listener_peer, udp_tx));
-                    thread::spawn(move || ping(ping_id, username, ping_tx));
+                    thread::spawn(move || ping(ping_id, username, ping_tx, ping_group));
                     thread::spawn(move || cleaning(cleaning_peer, cleaning_tx));
-                    thread::spawn(move || tcp_listener(tcp_peer, tcp_tx));
+                    thread::spawn(move || tcp_listener(tcp_peer, tcp_tx, tcp_listener_group));
                 
                 }
                 UiCommand::SendMessage { to, ip, text } => {
@@ -65,7 +73,10 @@ fn main() {
                     let err_tx = cmd_event_tx.clone();
 
                     thread::spawn(move || {
-                        if let Err(e) = tcp::send_message(ip, &text) {
+
+                        let wire = WireMessage::Direct { text };
+
+                        if let Err(e) = tcp::send_message(ip, &wire) {
                             let _ = err_tx.send(Event::System { 
                                 text: format!("Error sending to {to}: {e}")
                              });
@@ -73,6 +84,40 @@ fn main() {
                         }
                     });
                 }
+                UiCommand::JoinGroup { group } => {
+                    my_groups.lock().unwrap().insert(group);
+                }
+
+                UiCommand::LeaveGroup { group } => {
+                    // TODO (Step 2): Remove `group` from `my_groups`.
+                    my_groups.lock().unwrap().remove(&group);
+                }
+                UiCommand::SendGroupMessage { group, text } => {
+                let targets: Vec<std::net::IpAddr> = {
+                let map = peers.lock().unwrap();
+                map.values()
+                    .filter(|p| p.groups.contains(&group))
+                    .map(|p| p.ip)
+                    .collect()
+};
+
+                for ip in targets {
+                    let wire = WireMessage::Group {
+                        group: group.clone(),
+                        text: text.clone(),
+                    };
+                    let err_tx = cmd_event_tx.clone();
+
+                    thread::spawn(move || {
+                        if let Err(e) = tcp::send_message(ip, &wire) {
+                            let _ = err_tx.send(Event::System {
+                                text: format!("Group send to {ip} failed: {e}"),
+                            });
+                        }
+                    });
+                }
+            }
+
                 UiCommand::Quit => break,
             }
         }
