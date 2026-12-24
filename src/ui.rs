@@ -1,7 +1,9 @@
-//! Complete 3-screen `ratatui` terminal UI for TermHinal:
+//! Complete `ratatui` terminal UI for TermHinal:
 //!   1. `Username`   — centered username prompt (skipped if valid CLI arg passed)
-//!   2. `Menu`       — centered main menu (Direct Chat, Group Chat coming soon, Quit)
+//!   2. `Menu`       — centered main menu (Direct Chat, Group Chat, Quit)
 //!   3. `DirectChat` — peer sidebar + chat log + message input
+//!   4. `GroupLobby` — your groups + Create group (auto code) + Join by code
+//!   5. `GroupChat`  — joined groups sidebar + group chat log + message input
 //!
 //! You do NOT need to edit this file to wire up networking.
 //! It communicates with `main.rs` through two simple channels:
@@ -25,7 +27,7 @@ use ratatui::{
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SIDEBAR_WIDTH: u16 = 24;
 const MENU_ITEMS: usize = 3; // Direct Chat, Group Chat, Quit
@@ -36,6 +38,12 @@ pub enum UiCommand {
     SetUsername { username: String },
     /// User pressed Enter with a peer selected in Direct Chat.
     SendMessage { to: String, ip: IpAddr, text: String },
+    /// User created a new group or joined an existing one by its unique code.
+    JoinGroup { group: String },
+    /// User ran `/leave` inside a group chat.
+    LeaveGroup { group: String },
+    /// User pressed Enter inside a Group Chat.
+    SendGroupMessage { group: String, text: String },
     /// User exited (`Esc` on Menu, `Ctrl+C`, or `/quit`).
     Quit,
 }
@@ -45,6 +53,15 @@ enum Screen {
     Username,
     Menu,
     DirectChat,
+    GroupLobby,
+    GroupChat,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LobbyMode {
+    Browse,
+    Create,
+    Join,
 }
 
 #[derive(Clone)]
@@ -52,6 +69,21 @@ struct PeerEntry {
     name: String,
     ip: IpAddr,
     unread: usize,
+}
+
+#[derive(Clone)]
+struct GroupEntry {
+    /// Local display name (set when creating a group).
+    name: Option<String>,
+    /// Unique 4-digit numeric group code sent on the wire (e.g. `4829`).
+    code: String,
+    unread: usize,
+}
+
+impl GroupEntry {
+    fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.code)
+    }
 }
 
 enum MsgKind {
@@ -77,6 +109,11 @@ impl TextInput {
             value: String::new(),
             cursor: 0,
         }
+    }
+
+    fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
     }
 
     fn byte_index(&self) -> usize {
@@ -132,8 +169,7 @@ impl TextInput {
 
     fn take_trimmed(&mut self) -> String {
         let trimmed = self.value.trim().to_string();
-        self.value.clear();
-        self.cursor = 0;
+        self.clear();
         trimmed
     }
 
@@ -193,16 +229,22 @@ struct App {
     username_input: TextInput,
     username_error: Option<String>,
     menu_selected: usize,
-    menu_notice: Option<String>,
+    // Direct chat state
     peers: Vec<PeerEntry>,
-    /// Chat histories keyed by peer username.
     conversations: HashMap<String, Vec<ChatMessage>>,
-    /// Notices shown when no peer is selected yet.
     system_log: Vec<ChatMessage>,
-    /// Selected index into `peers`.
     selected_peer: usize,
     chat_input: TextInput,
-    /// Lines scrolled UP from the bottom of the active chat (0 = follow latest).
+    // Group chat state
+    lobby_mode: LobbyMode,
+    lobby_selected: usize,
+    lobby_input: TextInput,
+    lobby_error: Option<String>,
+    groups: Vec<GroupEntry>,
+    group_conversations: HashMap<String, Vec<ChatMessage>>,
+    selected_group: usize,
+    group_input: TextInput,
+    // Shared scroll offset (lines scrolled UP from bottom)
     scroll_from_bottom: usize,
     should_quit: bool,
     cmd_tx: Sender<UiCommand>,
@@ -236,7 +278,6 @@ impl App {
             username_input: TextInput::new(),
             username_error,
             menu_selected: 0,
-            menu_notice: None,
             peers: Vec::new(),
             conversations: HashMap::new(),
             system_log: vec![ChatMessage {
@@ -246,14 +287,31 @@ impl App {
             }],
             selected_peer: 0,
             chat_input: TextInput::new(),
+            lobby_mode: LobbyMode::Browse,
+            lobby_selected: 0,
+            lobby_input: TextInput::new(),
+            lobby_error: None,
+            groups: Vec::new(),
+            group_conversations: HashMap::new(),
+            selected_group: 0,
+            group_input: TextInput::new(),
             scroll_from_bottom: 0,
             should_quit: false,
             cmd_tx,
         }
     }
 
-    fn total_unread(&self) -> usize {
+    fn total_dm_unread(&self) -> usize {
         self.peers.iter().map(|p| p.unread).sum()
+    }
+
+    fn total_group_unread(&self) -> usize {
+        self.groups.iter().map(|g| g.unread).sum()
+    }
+
+    fn lobby_item_count(&self) -> usize {
+        // joined groups + Create + Join + Back
+        self.groups.len() + 3
     }
 
     fn active_peer(&self) -> Option<&PeerEntry> {
@@ -264,29 +322,66 @@ impl App {
         self.active_peer().map(|p| p.name.as_str())
     }
 
-    fn push_message(&mut self, peer_name: &str, kind: MsgKind, text: String) {
+    fn active_group(&self) -> Option<&GroupEntry> {
+        self.groups.get(self.selected_group)
+    }
+
+    fn active_group_code(&self) -> Option<&str> {
+        self.active_group().map(|g| g.code.as_str())
+    }
+
+    fn push_dm(&mut self, peer_name: &str, kind: MsgKind, text: String) {
         self.conversations
             .entry(peer_name.to_string())
             .or_default()
             .push(ChatMessage { kind, text });
     }
 
+    fn push_group_msg(&mut self, code: &str, kind: MsgKind, text: String) {
+        self.group_conversations
+            .entry(code.to_string())
+            .or_default()
+            .push(ChatMessage { kind, text });
+    }
+
     fn push_system_active(&mut self, text: impl Into<String>) {
         let text = text.into();
-        if let Some(name) = self.active_peer_name().map(str::to_string) {
-            self.push_message(&name, MsgKind::System, text);
-        } else {
-            self.system_log.push(ChatMessage {
-                kind: MsgKind::System,
-                text,
-            });
+        match self.screen {
+            Screen::GroupChat => {
+                if let Some(code) = self.active_group_code().map(str::to_string) {
+                    self.push_group_msg(&code, MsgKind::System, text);
+                } else {
+                    self.system_log.push(ChatMessage {
+                        kind: MsgKind::System,
+                        text,
+                    });
+                }
+            }
+            _ => {
+                if let Some(name) = self.active_peer_name().map(str::to_string) {
+                    self.push_dm(&name, MsgKind::System, text);
+                } else {
+                    self.system_log.push(ChatMessage {
+                        kind: MsgKind::System,
+                        text,
+                    });
+                }
+            }
         }
     }
 
-    fn clear_active_unread(&mut self) {
+    fn clear_active_dm_unread(&mut self) {
         if self.screen == Screen::DirectChat {
             if let Some(peer) = self.peers.get_mut(self.selected_peer) {
                 peer.unread = 0;
+            }
+        }
+    }
+
+    fn clear_active_group_unread(&mut self) {
+        if self.screen == Screen::GroupChat {
+            if let Some(group) = self.groups.get_mut(self.selected_group) {
+                group.unread = 0;
             }
         }
     }
@@ -298,7 +393,7 @@ impl App {
             self.selected_peer = idx.min(self.peers.len() - 1);
         }
         self.scroll_from_bottom = 0;
-        self.clear_active_unread();
+        self.clear_active_dm_unread();
     }
 
     fn select_prev_peer(&mut self) {
@@ -320,6 +415,60 @@ impl App {
         self.select_peer_index(next);
     }
 
+    fn select_group_index(&mut self, idx: usize) {
+        if self.groups.is_empty() {
+            self.selected_group = 0;
+        } else {
+            self.selected_group = idx.min(self.groups.len() - 1);
+        }
+        self.scroll_from_bottom = 0;
+        self.clear_active_group_unread();
+    }
+
+    fn select_prev_group(&mut self) {
+        if self.groups.is_empty() {
+            return;
+        }
+        if self.selected_group == 0 {
+            self.select_group_index(self.groups.len() - 1);
+        } else {
+            self.select_group_index(self.selected_group - 1);
+        }
+    }
+
+    fn select_next_group(&mut self) {
+        if self.groups.is_empty() {
+            return;
+        }
+        let next = (self.selected_group + 1) % self.groups.len();
+        self.select_group_index(next);
+    }
+
+    fn open_or_join_group(&mut self, code: String, name: Option<String>) {
+        let idx = if let Some(pos) = self.groups.iter().position(|g| g.code == code) {
+            pos
+        } else {
+            let notice = match &name {
+                Some(n) => format!("Group \"{n}\" created! Share this code so others can join: {code}"),
+                None => format!("Joined group {code}. Waiting for messages…"),
+            };
+            self.groups.push(GroupEntry {
+                name,
+                code: code.clone(),
+                unread: 0,
+            });
+            self.push_group_msg(&code, MsgKind::System, notice);
+            let _ = self.cmd_tx.send(UiCommand::JoinGroup { group: code });
+            self.groups.len() - 1
+        };
+
+        self.lobby_mode = LobbyMode::Browse;
+        self.lobby_error = None;
+        self.lobby_input.clear();
+        self.screen = Screen::GroupChat;
+        self.select_group_index(idx);
+    }
+
     fn apply_event(&mut self, ev: Event) {
         match ev {
             Event::PeerOnline { name, ip } => {
@@ -332,7 +481,7 @@ impl App {
                         ip,
                         unread: 0,
                     });
-                    self.push_message(&name, MsgKind::System, format!("{name} ({ip}) is online."));
+                    self.push_dm(&name, MsgKind::System, format!("{name} ({ip}) is online."));
                     if was_empty {
                         self.select_peer_index(0);
                     }
@@ -340,27 +489,44 @@ impl App {
             }
             Event::PeerOffline { name } => {
                 self.peers.retain(|p| p.name != name);
-                self.push_message(&name, MsgKind::System, format!("{name} went offline."));
+                self.push_dm(&name, MsgKind::System, format!("{name} went offline."));
                 self.select_peer_index(self.selected_peer);
             }
             Event::MessageReceived { from, msg } => {
                 let is_known = self.peers.iter().any(|p| p.name == from);
                 if is_known {
-                    self.push_message(&from, MsgKind::Peer(from.clone()), msg);
-                    let viewing_this_peer = self.screen == Screen::DirectChat
+                    self.push_dm(&from, MsgKind::Peer(from.clone()), msg);
+                    let viewing = self.screen == Screen::DirectChat
                         && self.active_peer_name() == Some(from.as_str());
-                    if !viewing_this_peer {
+                    if !viewing {
                         if let Some(peer) = self.peers.iter_mut().find(|p| p.name == from) {
                             peer.unread += 1;
                         }
                     }
                 } else if let Some(name) = self.active_peer_name().map(str::to_string) {
-                    self.push_message(&name, MsgKind::Peer(from), msg);
+                    self.push_dm(&name, MsgKind::Peer(from), msg);
                 } else {
                     self.system_log.push(ChatMessage {
                         kind: MsgKind::Peer(from),
                         text: msg,
                     });
+                }
+            }
+            Event::GroupMessageReceived { group, from, msg } => {
+                if !self.groups.iter().any(|g| g.code == group) {
+                    self.groups.push(GroupEntry {
+                        name: None,
+                        code: group.clone(),
+                        unread: 0,
+                    });
+                }
+                self.push_group_msg(&group, MsgKind::Peer(from), msg);
+                let viewing = self.screen == Screen::GroupChat
+                    && self.active_group_code() == Some(group.as_str());
+                if !viewing {
+                    if let Some(entry) = self.groups.iter_mut().find(|g| g.code == group) {
+                        entry.unread += 1;
+                    }
                 }
             }
             Event::System { text } => {
@@ -389,6 +555,8 @@ impl App {
             Screen::Username => self.handle_username_key(key),
             Screen::Menu => self.handle_menu_key(key),
             Screen::DirectChat => self.handle_chat_key(key),
+            Screen::GroupLobby => self.handle_lobby_key(key),
+            Screen::GroupChat => self.handle_group_chat_key(key),
         }
     }
 
@@ -401,7 +569,7 @@ impl App {
                     Ok(()) => {
                         self.username = candidate.clone();
                         self.username_error = None;
-                        self.username_input.take_trimmed();
+                        self.username_input.clear();
                         self.screen = Screen::Menu;
                         let _ = self.cmd_tx.send(UiCommand::SetUsername {
                             username: candidate,
@@ -429,22 +597,21 @@ impl App {
                 } else {
                     self.menu_selected - 1
                 };
-                self.menu_notice = None;
             }
             KeyCode::Down | KeyCode::Tab => {
                 self.menu_selected = (self.menu_selected + 1) % MENU_ITEMS;
-                self.menu_notice = None;
             }
             KeyCode::Enter => match self.menu_selected {
                 0 => {
-                    self.menu_notice = None;
                     self.screen = Screen::DirectChat;
                     self.scroll_from_bottom = 0;
-                    self.clear_active_unread();
+                    self.clear_active_dm_unread();
                 }
                 1 => {
-                    self.menu_notice =
-                        Some("Group Chat is coming in the next version.".to_string());
+                    self.screen = Screen::GroupLobby;
+                    self.lobby_mode = LobbyMode::Browse;
+                    self.lobby_error = None;
+                    self.lobby_selected = 0;
                 }
                 _ => self.quit(),
             },
@@ -452,12 +619,104 @@ impl App {
         }
     }
 
+    fn handle_lobby_key(&mut self, key: KeyEvent) {
+        match self.lobby_mode {
+            LobbyMode::Browse => match key.code {
+                KeyCode::Esc => self.screen = Screen::Menu,
+                KeyCode::Up | KeyCode::BackTab => {
+                    let count = self.lobby_item_count();
+                    self.lobby_selected = if self.lobby_selected == 0 {
+                        count - 1
+                    } else {
+                        self.lobby_selected - 1
+                    };
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    let count = self.lobby_item_count();
+                    self.lobby_selected = (self.lobby_selected + 1) % count;
+                }
+                KeyCode::Char('c') => {
+                    self.lobby_mode = LobbyMode::Create;
+                    self.lobby_input.clear();
+                    self.lobby_error = None;
+                }
+                KeyCode::Char('j') => {
+                    self.lobby_mode = LobbyMode::Join;
+                    self.lobby_input.clear();
+                    self.lobby_error = None;
+                }
+                KeyCode::Enter => {
+                    let n = self.groups.len();
+                    if self.lobby_selected < n {
+                        self.screen = Screen::GroupChat;
+                        self.select_group_index(self.lobby_selected);
+                    } else if self.lobby_selected == n {
+                        self.lobby_mode = LobbyMode::Create;
+                        self.lobby_input.clear();
+                        self.lobby_error = None;
+                    } else if self.lobby_selected == n + 1 {
+                        self.lobby_mode = LobbyMode::Join;
+                        self.lobby_input.clear();
+                        self.lobby_error = None;
+                    } else {
+                        self.screen = Screen::Menu;
+                    }
+                }
+                _ => {}
+            },
+            LobbyMode::Create => match key.code {
+                KeyCode::Esc => {
+                    self.lobby_mode = LobbyMode::Browse;
+                    self.lobby_input.clear();
+                    self.lobby_error = None;
+                }
+                KeyCode::Enter => {
+                    let name = self.lobby_input.value.trim().to_string();
+                    match validate_group_name(&name) {
+                        Ok(()) => {
+                            let code = generate_group_code();
+                            self.open_or_join_group(code, Some(name));
+                        }
+                        Err(msg) => {
+                            self.lobby_error = Some(msg.to_string());
+                        }
+                    }
+                }
+                _ => {
+                    if self.lobby_input.handle_edit_key(key) {
+                        self.lobby_error = None;
+                    }
+                }
+            },
+            LobbyMode::Join => match key.code {
+                KeyCode::Esc => {
+                    self.lobby_mode = LobbyMode::Browse;
+                    self.lobby_input.clear();
+                    self.lobby_error = None;
+                }
+                KeyCode::Enter => {
+                    let code = self.lobby_input.value.trim().to_string();
+                    match validate_group_code(&code) {
+                        Ok(()) => {
+                            self.open_or_join_group(code, None);
+                        }
+                        Err(msg) => {
+                            self.lobby_error = Some(msg.to_string());
+                        }
+                    }
+                }
+                _ => {
+                    if self.lobby_input.handle_edit_key(key) {
+                        self.lobby_error = None;
+                    }
+                }
+            },
+        }
+    }
+
     fn handle_chat_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => {
-                self.screen = Screen::Menu;
-                self.menu_notice = None;
-            }
+            KeyCode::Esc => self.screen = Screen::Menu,
             KeyCode::Enter => self.handle_chat_submit(),
             KeyCode::Up | KeyCode::BackTab => self.select_prev_peer(),
             KeyCode::Down | KeyCode::Tab => self.select_next_peer(),
@@ -484,7 +743,6 @@ impl App {
         match raw.as_str() {
             "/back" | "/menu" => {
                 self.screen = Screen::Menu;
-                self.menu_notice = None;
                 return;
             }
             "/quit" | "/exit" => {
@@ -510,7 +768,7 @@ impl App {
         }
 
         if let Some(peer) = self.active_peer().cloned() {
-            self.push_message(&peer.name, MsgKind::Me, raw.clone());
+            self.push_dm(&peer.name, MsgKind::Me, raw.clone());
             let _ = self.cmd_tx.send(UiCommand::SendMessage {
                 to: peer.name,
                 ip: peer.ip,
@@ -518,6 +776,90 @@ impl App {
             });
         } else {
             self.push_system_active("No peer selected yet — wait for someone to come online.");
+        }
+    }
+
+    fn handle_group_chat_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.screen = Screen::GroupLobby;
+                self.lobby_mode = LobbyMode::Browse;
+                self.lobby_error = None;
+            }
+            KeyCode::Enter => self.handle_group_submit(),
+            KeyCode::Up | KeyCode::BackTab => self.select_prev_group(),
+            KeyCode::Down | KeyCode::Tab => self.select_next_group(),
+            KeyCode::PageUp => {
+                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(6);
+            }
+            KeyCode::PageDown => {
+                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(6);
+            }
+            _ => {
+                self.group_input.handle_edit_key(key);
+            }
+        }
+    }
+
+    fn handle_group_submit(&mut self) {
+        let raw = self.group_input.take_trimmed();
+        self.scroll_from_bottom = 0;
+
+        if raw.is_empty() {
+            return;
+        }
+
+        match raw.as_str() {
+            "/back" => {
+                self.screen = Screen::GroupLobby;
+                self.lobby_mode = LobbyMode::Browse;
+                return;
+            }
+            "/menu" => {
+                self.screen = Screen::Menu;
+                return;
+            }
+            "/quit" | "/exit" => {
+                self.quit();
+                return;
+            }
+            "/clear" => {
+                if let Some(code) = self.active_group_code().map(str::to_string) {
+                    self.group_conversations.remove(&code);
+                }
+                return;
+            }
+            "/leave" => {
+                if let Some(code) = self.active_group_code().map(str::to_string) {
+                    self.groups.retain(|g| g.code != code);
+                    self.group_conversations.remove(&code);
+                    let _ = self.cmd_tx.send(UiCommand::LeaveGroup { group: code });
+                    if self.groups.is_empty() {
+                        self.screen = Screen::GroupLobby;
+                        self.lobby_mode = LobbyMode::Browse;
+                        self.lobby_selected = 0;
+                    } else {
+                        self.select_group_index(self.selected_group);
+                    }
+                }
+                return;
+            }
+            "/help" => {
+                self.push_system_active(
+                    "Commands: /leave · /back (lobby) · /menu · /clear · /quit\n\
+                     Keys: ↑/↓ or Tab switch group · PgUp/PgDn scroll · Esc lobby · Ctrl+C quit",
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(code) = self.active_group_code().map(str::to_string) {
+            self.push_group_msg(&code, MsgKind::Me, raw.clone());
+            let _ = self.cmd_tx.send(UiCommand::SendGroupMessage {
+                group: code,
+                text: raw,
+            });
         }
     }
 }
@@ -528,6 +870,40 @@ fn validate_username(name: &str) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+fn validate_group_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.contains(' ') || name.len() > 24 {
+        Err("1–24 characters, no spaces.")
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_group_code(code: &str) -> Result<(), &'static str> {
+    if code.len() != 4 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        Err("Code must be 4 digits (e.g. 4829).")
+    } else {
+        Ok(())
+    }
+}
+
+/// Generates a short 4-digit numeric group code (e.g. `4829`) without any extra dependencies.
+fn generate_group_code() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut code = String::with_capacity(4);
+    for _ in 0..4 {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let digit = (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % 10) as u8;
+        code.push((b'0' + digit) as char);
+    }
+    code
 }
 
 /// Entry point called from `main.rs` after `ratatui::init()`.
@@ -548,7 +924,7 @@ pub fn run(
             }
         }
 
-        // Keep draining network events on every screen so nothing is missed on Menu.
+        // Keep draining network events on every screen so nothing is missed.
         while let Ok(ev) = rx.try_recv() {
             app.apply_event(ev);
         }
@@ -568,6 +944,8 @@ fn draw(frame: &mut Frame, app: &App) {
         Screen::Username => draw_username_screen(frame, area, app),
         Screen::Menu => draw_menu_screen(frame, area, app),
         Screen::DirectChat => draw_direct_chat_screen(frame, area, app),
+        Screen::GroupLobby => draw_group_lobby_screen(frame, area, app),
+        Screen::GroupChat => draw_group_chat_screen(frame, area, app),
     }
 }
 
@@ -593,18 +971,18 @@ fn logo_lines(inner_width: u16) -> Vec<Line<'static>> {
     vec![
         Line::from(vec![
             Span::styled("▀█▀ █▀▀ █▀█ █▄ ▄█ ", dim_style),
-            Span::styled("█ █ ", h_style),
-            Span::styled("▀█▀ █▄ █ ▄▀▄ █  ", dim_style),
+            Span::styled("█ █ ▀█▀ ", h_style),
+            Span::styled("█▄ █ ▄▀▄ █  ", dim_style),
         ]),
         Line::from(vec![
             Span::styled(" █  █▀  █▀▄ █ █ █ ", dim_style),
-            Span::styled("█▀█ ", h_style),
-            Span::styled(" █  █ ▀█ █▀█ █  ", dim_style),
+            Span::styled("█▀█  █  ", h_style),
+            Span::styled("█ ▀█ █▀█ █  ", dim_style),
         ]),
         Line::from(vec![
             Span::styled(" █  █▄▄ █ █ █   █ ", dim_style),
-            Span::styled("█ █ ", h_style),
-            Span::styled("▄█▄ █  █ █ █ █▄▄", dim_style),
+            Span::styled("█ █ ▄█▄ ", h_style),
+            Span::styled("█  █ █ █ █▄▄", dim_style),
         ]),
     ]
 }
@@ -649,40 +1027,13 @@ fn draw_username_screen(frame: &mut Frame, area: Rect, app: &App) {
         subtitle_area,
     );
 
-    let input_block = Block::default()
-        .title(Span::styled(
-            " Choose a username ",
-            Style::default().fg(ACCENT),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT));
-    let input_inner = input_block.inner(input_area);
-    frame.render_widget(input_block, input_area);
-
-    let prefix = "› ";
-    let prefix_len = 2u16;
-    let max_text_width = input_inner.width.saturating_sub(prefix_len) as usize;
-    let (visible, cursor_offset) = app.username_input.visible_slice(max_text_width);
-
-    let input_line = if app.username_input.value.is_empty() {
-        Line::from(vec![
-            Span::styled(prefix, Style::default().fg(ACCENT)),
-            Span::styled("e.g. alice", Style::default().fg(DIM)),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(prefix, Style::default().fg(ACCENT)),
-            Span::styled(visible, Style::default().fg(TEXT)),
-        ])
-    };
-    frame.render_widget(Paragraph::new(input_line), input_inner);
-
-    if input_inner.width > prefix_len && input_inner.height > 0 {
-        let cx =
-            (input_inner.x + prefix_len + cursor_offset as u16).min(input_inner.x + input_inner.width - 1);
-        frame.set_cursor_position(Position::new(cx, input_inner.y));
-    }
+    draw_labeled_input(
+        frame,
+        input_area,
+        " Choose a username ",
+        &app.username_input,
+        "e.g. afsal",
+    );
 
     let hint_text = if let Some(err) = &app.username_error {
         Line::from(Span::styled(
@@ -706,14 +1057,17 @@ fn draw_username_screen(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("Esc / Ctrl+C ", Style::default().fg(ACCENT)),
         Span::styled("Quit", Style::default().fg(DIM)),
     ]);
-    frame.render_widget(Paragraph::new(footer).alignment(Alignment::Center), footer_area);
+    frame.render_widget(
+        Paragraph::new(footer).alignment(Alignment::Center),
+        footer_area,
+    );
 }
 
 fn draw_menu_screen(frame: &mut Frame, area: Rect, app: &App) {
     let [body_area, footer_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
 
-    let card = centered_rect(body_area, 54, 16);
+    let card = centered_rect(body_area, 54, 15);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -725,13 +1079,12 @@ fn draw_menu_screen(frame: &mut Frame, area: Rect, app: &App) {
     let logo = logo_lines(inner.width);
     let logo_h = logo.len() as u16;
 
-    let [title_area, _, status_area, _, list_area, notice_area] = Layout::vertical([
+    let [title_area, _, status_area, _, list_area] = Layout::vertical([
         Constraint::Length(logo_h),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(5),
-        Constraint::Length(1),
     ])
     .areas(inner);
 
@@ -758,7 +1111,7 @@ fn draw_menu_screen(frame: &mut Frame, area: Rect, app: &App) {
         status_area,
     );
 
-    let unread = app.total_unread();
+    let dm_unread = app.total_dm_unread();
     let mut direct_spans = vec![Span::styled(
         "Direct Chat",
         Style::default()
@@ -769,20 +1122,36 @@ fn draw_menu_screen(frame: &mut Frame, area: Rect, app: &App) {
                 Modifier::empty()
             }),
     )];
-    if unread > 0 {
+    if dm_unread > 0 {
         direct_spans.push(Span::styled(
-            format!(" ({unread})"),
+            format!(" ({dm_unread})"),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ));
     }
 
-    let group_spans = vec![
-        Span::styled(
-            "Group Chat",
-            Style::default().fg(if app.menu_selected == 1 { ACCENT } else { DIM }),
-        ),
-        Span::styled("  (coming soon)", Style::default().fg(DIM)),
-    ];
+    let grp_unread = app.total_group_unread();
+    let mut group_spans = vec![Span::styled(
+        "Group Chat",
+        Style::default()
+            .fg(if app.menu_selected == 1 { ACCENT } else { TEXT })
+            .add_modifier(if app.menu_selected == 1 {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+    )];
+    if !app.groups.is_empty() {
+        group_spans.push(Span::styled(
+            format!("  [{} joined]", app.groups.len()),
+            Style::default().fg(DIM),
+        ));
+    }
+    if grp_unread > 0 {
+        group_spans.push(Span::styled(
+            format!(" ({grp_unread})"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     let quit_spans = vec![Span::styled(
         "Quit",
@@ -815,17 +1184,6 @@ fn draw_menu_screen(frame: &mut Frame, area: Rect, app: &App) {
     let mut state = ListState::default().with_selected(Some(app.menu_selected));
     frame.render_stateful_widget(list, list_area, &mut state);
 
-    if let Some(notice) = &app.menu_notice {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                notice.clone(),
-                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-            )))
-            .alignment(Alignment::Center),
-            notice_area,
-        );
-    }
-
     let footer = Line::from(vec![
         Span::styled(" ↑/↓ Tab ", Style::default().fg(ACCENT)),
         Span::styled("Select  ", Style::default().fg(DIM)),
@@ -834,7 +1192,245 @@ fn draw_menu_screen(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("Esc ", Style::default().fg(ACCENT)),
         Span::styled("Quit", Style::default().fg(DIM)),
     ]);
-    frame.render_widget(Paragraph::new(footer).alignment(Alignment::Center), footer_area);
+    frame.render_widget(
+        Paragraph::new(footer).alignment(Alignment::Center),
+        footer_area,
+    );
+}
+
+fn draw_group_lobby_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let [body_area, footer_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+
+    let extra_rows = app.groups.len().min(6) as u16;
+    let card_h = match app.lobby_mode {
+        LobbyMode::Browse => (12 + extra_rows).min(body_area.height),
+        LobbyMode::Create | LobbyMode::Join => 13.min(body_area.height),
+    };
+
+    let card = centered_rect(body_area, 58, card_h);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .padding(Padding::new(2, 2, 1, 1));
+    let inner = block.inner(card);
+    frame.render_widget(block, card);
+
+    match app.lobby_mode {
+        LobbyMode::Browse => {
+            let [title_area, subtitle_area, _, list_area] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(5),
+            ])
+            .areas(inner);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Group Chat",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )))
+                .alignment(Alignment::Center),
+                title_area,
+            );
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Create a group or enter a shared code to join",
+                    Style::default().fg(DIM),
+                )))
+                .alignment(Alignment::Center),
+                subtitle_area,
+            );
+
+            let mut items: Vec<ListItem> = Vec::with_capacity(app.lobby_item_count());
+            for (i, group) in app.groups.iter().enumerate() {
+                let selected = app.lobby_selected == i;
+                let mut spans = vec![
+                    Span::styled("# ", Style::default().fg(ACCENT)),
+                    Span::styled(
+                        group.display_name().to_string(),
+                        Style::default()
+                            .fg(if selected { ACCENT } else { TEXT })
+                            .add_modifier(if selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(format!("  ({})", group.code), Style::default().fg(DIM)),
+                ];
+                if group.unread > 0 {
+                    spans.push(Span::styled(
+                        format!("  • {}", group.unread),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                items.push(ListItem::new(Line::from(spans)));
+            }
+
+            let n = app.groups.len();
+            items.push(ListItem::new(Line::from(Span::styled(
+                "+ Create a new group",
+                Style::default()
+                    .fg(if app.lobby_selected == n {
+                        ACCENT
+                    } else {
+                        TEXT
+                    })
+                    .add_modifier(if app.lobby_selected == n {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ))));
+            items.push(ListItem::new(Line::from(Span::styled(
+                "+ Join with group code",
+                Style::default()
+                    .fg(if app.lobby_selected == n + 1 {
+                        ACCENT
+                    } else {
+                        TEXT
+                    })
+                    .add_modifier(if app.lobby_selected == n + 1 {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ))));
+            items.push(ListItem::new(Line::from(Span::styled(
+                "← Back to Menu",
+                Style::default().fg(if app.lobby_selected == n + 2 {
+                    ACCENT
+                } else {
+                    DIM
+                }),
+            ))));
+
+            let list_block = Block::default()
+                .title(Span::styled(
+                    format!(" Your Groups ({}) ", app.groups.len()),
+                    Style::default().fg(TEXT),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER))
+                .padding(Padding::horizontal(1));
+
+            let list = List::new(items)
+                .block(list_block)
+                .highlight_symbol("▸ ")
+                .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+
+            let mut state = ListState::default().with_selected(Some(app.lobby_selected));
+            frame.render_stateful_widget(list, list_area, &mut state);
+
+            let footer = Line::from(vec![
+                Span::styled(" ↑/↓ Tab ", Style::default().fg(ACCENT)),
+                Span::styled("Select  ", Style::default().fg(DIM)),
+                Span::styled("Enter ", Style::default().fg(ACCENT)),
+                Span::styled("Open  ", Style::default().fg(DIM)),
+                Span::styled("c ", Style::default().fg(ACCENT)),
+                Span::styled("Create  ", Style::default().fg(DIM)),
+                Span::styled("j ", Style::default().fg(ACCENT)),
+                Span::styled("Join  ", Style::default().fg(DIM)),
+                Span::styled("Esc ", Style::default().fg(ACCENT)),
+                Span::styled("Menu", Style::default().fg(DIM)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(footer).alignment(Alignment::Center),
+                footer_area,
+            );
+        }
+        LobbyMode::Create | LobbyMode::Join => {
+            let is_create = app.lobby_mode == LobbyMode::Create;
+            let [title_area, subtitle_area, _, input_area, hint_area] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(2),
+            ])
+            .areas(inner);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    if is_create {
+                        "Create Group"
+                    } else {
+                        "Join Group"
+                    },
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )))
+                .alignment(Alignment::Center),
+                title_area,
+            );
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    if is_create {
+                        "Name your group — we'll generate a 4-digit join code"
+                    } else {
+                        "Enter the 4-digit code shared by your friend"
+                    },
+                    Style::default().fg(DIM),
+                )))
+                .alignment(Alignment::Center),
+                subtitle_area,
+            );
+
+            draw_labeled_input(
+                frame,
+                input_area,
+                if is_create {
+                    " Group name "
+                } else {
+                    " Group code "
+                },
+                &app.lobby_input,
+                if is_create {
+                    "e.g. rust"
+                } else {
+                    "e.g. 4829"
+                },
+            );
+
+            let hint = if let Some(err) = &app.lobby_error {
+                Line::from(Span::styled(
+                    err.clone(),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::ITALIC),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    if is_create {
+                        "1–24 chars · no spaces"
+                    } else {
+                        "4 digits (0–9)"
+                    },
+                    Style::default().fg(DIM),
+                ))
+            };
+            frame.render_widget(Paragraph::new(hint).alignment(Alignment::Center), hint_area);
+
+            let footer = Line::from(vec![
+                Span::styled(" Enter ", Style::default().fg(ACCENT)),
+                Span::styled(
+                    if is_create { "Create  " } else { "Join  " },
+                    Style::default().fg(DIM),
+                ),
+                Span::styled("Esc ", Style::default().fg(ACCENT)),
+                Span::styled("Cancel  ", Style::default().fg(DIM)),
+                Span::styled("Ctrl+C ", Style::default().fg(ACCENT)),
+                Span::styled("Quit", Style::default().fg(DIM)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(footer).alignment(Alignment::Center),
+                footer_area,
+            );
+        }
+    }
 }
 
 fn draw_direct_chat_screen(frame: &mut Frame, area: Rect, app: &App) {
@@ -845,23 +1441,96 @@ fn draw_direct_chat_screen(frame: &mut Frame, area: Rect, app: &App) {
     ])
     .areas(area);
 
-    draw_header(frame, header_area, app);
+    draw_header(frame, header_area, "Direct Chat", app);
 
     let sidebar_w = SIDEBAR_WIDTH.min(body_area.width / 3).max(16);
     let [sidebar_area, main_area] =
         Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(10)]).areas(body_area);
 
-    draw_sidebar(frame, sidebar_area, app);
+    draw_peer_sidebar(frame, sidebar_area, app);
 
     let [chat_area, input_area] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main_area);
 
-    draw_chat(frame, chat_area, app);
-    draw_input(frame, input_area, app);
-    draw_chat_footer(frame, footer_area);
+    let title = if let Some(peer) = app.active_peer() {
+        format!(" {} · {} ", peer.name, peer.ip)
+    } else {
+        " Chat ".to_string()
+    };
+    let messages: &[ChatMessage] = if let Some(name) = app.active_peer_name() {
+        app.conversations
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        app.system_log.as_slice()
+    };
+    draw_chat_panel(frame, chat_area, &title, messages, app.scroll_from_bottom);
+
+    let prompt_label = if let Some(peer) = app.active_peer() {
+        format!(" Message {} ", peer.name)
+    } else {
+        " Message ".to_string()
+    };
+    let placeholder = if app.peers.is_empty() {
+        "Waiting for peers… (or /help)"
+    } else {
+        "Type a message…"
+    };
+    draw_labeled_input(frame, input_area, &prompt_label, &app.chat_input, placeholder);
+    draw_chat_footer(frame, footer_area, false);
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_group_chat_screen(frame: &mut Frame, area: Rect, app: &App) {
+    let [header_area, body_area, footer_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    draw_header(frame, header_area, "Group Chat", app);
+
+    let sidebar_w = SIDEBAR_WIDTH.min(body_area.width / 3).max(16);
+    let [sidebar_area, main_area] =
+        Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(10)]).areas(body_area);
+
+    draw_group_sidebar(frame, sidebar_area, app);
+
+    let [chat_area, input_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main_area);
+
+    let title = if let Some(group) = app.active_group() {
+        format!(" # {} · code: {} ", group.display_name(), group.code)
+    } else {
+        " Group Chat ".to_string()
+    };
+    let messages: &[ChatMessage] = if let Some(code) = app.active_group_code() {
+        app.group_conversations
+            .get(code)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    draw_chat_panel(frame, chat_area, &title, messages, app.scroll_from_bottom);
+
+    let prompt_label = if let Some(group) = app.active_group() {
+        format!(" Message #{} ", group.display_name())
+    } else {
+        " Message ".to_string()
+    };
+    draw_labeled_input(
+        frame,
+        input_area,
+        &prompt_label,
+        &app.group_input,
+        "Type a message… (/leave to exit group)",
+    );
+    draw_chat_footer(frame, footer_area, true);
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, mode: &str, app: &App) {
     let peer_word = if app.peers.len() == 1 {
         "peer"
     } else {
@@ -874,7 +1543,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled("  │  ", Style::default().fg(BORDER)),
-        Span::styled("Direct Chat", Style::default().fg(TEXT)),
+        Span::styled(mode, Style::default().fg(TEXT)),
         Span::styled("  │  ", Style::default().fg(BORDER)),
         Span::styled(format!("@{}", app.username), Style::default().fg(TEXT)),
         Span::styled("  │  ", Style::default().fg(BORDER)),
@@ -887,7 +1556,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_peer_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .title(Span::styled(
             format!(" Online ({}) ", app.peers.len()),
@@ -946,16 +1615,65 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
-    let title = if let Some(peer) = app.active_peer() {
-        format!(" {} · {} ", peer.name, peer.ip)
-    } else {
-        " Chat ".to_string()
-    };
-
+fn draw_group_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .title(Span::styled(
-            title,
+            format!(" Groups ({}) ", app.groups.len()),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .padding(Padding::horizontal(1));
+
+    let items: Vec<ListItem> = app
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let is_selected = app.selected_group == i;
+            let mut spans = vec![
+                Span::styled("# ", Style::default().fg(ACCENT)),
+                Span::styled(
+                    group.display_name().to_string(),
+                    Style::default()
+                        .fg(if is_selected { ACCENT } else { TEXT })
+                        .add_modifier(if is_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ];
+            if group.unread > 0 {
+                spans.push(Span::styled(
+                    format!(" ({})", group.unread),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_symbol("▸ ")
+        .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+
+    let mut state = ListState::default().with_selected(Some(app.selected_group));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_chat_panel(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    messages: &[ChatMessage],
+    scroll_from_bottom: usize,
+) {
+    let block = Block::default()
+        .title(Span::styled(
+            title.to_string(),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -965,15 +1683,6 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let messages: &[ChatMessage] = if let Some(name) = app.active_peer_name() {
-        app.conversations
-            .get(name)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    } else {
-        app.system_log.as_slice()
-    };
 
     let mut lines: Vec<Line> = Vec::new();
     for msg in messages {
@@ -1025,7 +1734,7 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
     let total_visual_lines = wrapped_line_count(&lines, wrap_width);
     let view_height = inner.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(view_height);
-    let clamped_from_bottom = app.scroll_from_bottom.min(max_scroll);
+    let clamped_from_bottom = scroll_from_bottom.min(max_scroll);
     let scroll_y = max_scroll.saturating_sub(clamped_from_bottom);
 
     let paragraph = Paragraph::new(lines)
@@ -1050,15 +1759,15 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
-    let prompt_label = if let Some(peer) = app.active_peer() {
-        format!(" Message {} ", peer.name)
-    } else {
-        " Message ".to_string()
-    };
-
+fn draw_labeled_input(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    input: &TextInput,
+    placeholder: &str,
+) {
     let block = Block::default()
-        .title(Span::styled(prompt_label, Style::default().fg(DIM)))
+        .title(Span::styled(title.to_string(), Style::default().fg(DIM)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT));
@@ -1069,18 +1778,12 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
     let prefix = "› ";
     let prefix_len = 2u16;
     let max_text_width = inner.width.saturating_sub(prefix_len) as usize;
-    let (visible, cursor_offset) = app.chat_input.visible_slice(max_text_width);
+    let (visible, cursor_offset) = input.visible_slice(max_text_width);
 
-    let placeholder = if app.peers.is_empty() {
-        "Waiting for peers… (or /help)"
-    } else {
-        "Type a message…"
-    };
-
-    let line = if app.chat_input.value.is_empty() {
+    let line = if input.value.is_empty() {
         Line::from(vec![
             Span::styled(prefix, Style::default().fg(ACCENT)),
-            Span::styled(placeholder, Style::default().fg(DIM)),
+            Span::styled(placeholder.to_string(), Style::default().fg(DIM)),
         ])
     } else {
         Line::from(vec![
@@ -1098,10 +1801,10 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn draw_chat_footer(frame: &mut Frame, area: Rect) {
+fn draw_chat_footer(frame: &mut Frame, area: Rect, is_group: bool) {
     let hints = Line::from(vec![
         Span::styled(" ↑/↓ Tab ", Style::default().fg(ACCENT)),
-        Span::styled("Peer  ", Style::default().fg(DIM)),
+        Span::styled(if is_group { "Group  " } else { "Peer  " }, Style::default().fg(DIM)),
         Span::styled("Enter ", Style::default().fg(ACCENT)),
         Span::styled("Send  ", Style::default().fg(DIM)),
         Span::styled("PgUp/PgDn ", Style::default().fg(ACCENT)),
@@ -1109,7 +1812,7 @@ fn draw_chat_footer(frame: &mut Frame, area: Rect) {
         Span::styled("/help ", Style::default().fg(ACCENT)),
         Span::styled("Help  ", Style::default().fg(DIM)),
         Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::styled("Menu  ", Style::default().fg(DIM)),
+        Span::styled(if is_group { "Lobby  " } else { "Menu  " }, Style::default().fg(DIM)),
         Span::styled("Ctrl+C ", Style::default().fg(ACCENT)),
         Span::styled("Quit", Style::default().fg(DIM)),
     ]);

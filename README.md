@@ -1,378 +1,193 @@
-# TermHinal v1.0.0
+# TermHinal v2.1
 
 ### A Lightweight Peer-to-Peer Terminal Chat Application Built with Rust
 
-**TermHinal** is a lightweight, terminal-based peer-to-peer messaging
-application developed using Rust. It enables users connected to the same
-local area network (LAN) to discover one another automatically and
-exchange messages directly, without requiring a centralized messaging
-server.
+**TermHinal** is a lightweight, terminal-based peer-to-peer messaging application developed in Rust. It lets users on the same local area network (LAN) discover one another automatically, send direct messages, and create or join serverless group chats using unique shareable codes — all inside a clean `ratatui` terminal UI with no central server.
 
-The project explores the fundamentals of computer networking, peer
-discovery, TCP/UDP communication, concurrency, and shared-state
-management through a practical application.
+The project explores computer networking, peer discovery, JSON wire protocols, TCP/UDP communication, multithreading, shared-state synchronization, and channel-based TUI architecture.
 
-------------------------------------------------------------------------
+---
 
 ## ✨ Features
 
--   **Automatic Peer Discovery:** Discovers other running TermHinal
-    instances on the local network using UDP broadcast.
--   **Peer-to-Peer Messaging:** Sends messages directly between users
-    using TCP connections.
--   **Real-Time Message Reception:** Displays incoming messages directly
-    in the terminal.
--   **Online Peer Management:** Maintains a list of currently active
-    peers.
--   **Automatic Peer Cleanup:** Removes inactive peers from the online
-    list after a timeout.
--   **Unique Peer Identification:** Gives each running instance a unique
-    identifier.
--   **Multithreaded Architecture:** Runs networking operations
-    independently in background threads.
--   **Lightweight:** Uses Rust's standard networking and concurrency
-    libraries, with minimal external dependencies.
--   **Command-Line Interface:** Provides commands for discovering peers,
-    sending messages, and managing the application.
+- **Interactive Terminal UI (`ratatui`):** Multi-screen interface with a block-letter `termHinal` banner, username prompt, main menu, Direct Chat, Group Lobby, and Group Chat.
+- **Automatic Peer Discovery:** Discovers other TermHinal instances on the same LAN using periodic UDP JSON broadcasts.
+- **Direct Peer-to-Peer Messaging:** Sends messages directly between peers over TCP with connection timeouts and per-peer unread counts.
+- **Serverless Mesh Group Chat:** Create groups (auto-generating a unique code like `rust#4F9K`), join any group by typing its code, and message only members who belong to that group — no central host required.
+- **JSON Wire Protocol (`serde`):** Structured, single-line JSON packets for both UDP discovery and TCP messages (`Direct` / `Group`).
+- **Automatic Peer Cleanup:** Removes inactive peers after a timeout without dropping peers that restart quickly.
+- **Multithreaded Channel Architecture:** Separates networking threads from the UI thread using two `mpsc` channels (`Event` in, `UiCommand` out).
+- **Customizable Theme:** Accent, text, dim, and border colors are configured in `src/config.rs`.
 
-------------------------------------------------------------------------
+---
 
 ## 🛠️ Technology Stack
 
-  Technology   Purpose
-  ------------ ---------------------------------------------------
-  Rust         Core programming language
-  UDP          LAN peer discovery and broadcast
-  TCP          Direct message transmission
-  Threads      Concurrent networking operations
-  `Arc`        Shared ownership across threads
-  `Mutex`      Thread-safe access to shared peer information
-  `HashMap`    Storage and management of discovered peers
-  `if-addrs`   Network interface and broadcast address detection
+| Technology | Purpose |
+| --- | --- |
+| Rust (Edition 2024) | Core programming language |
+| `ratatui` | Terminal UI rendering & layout |
+| `serde` / `serde_json` | JSON serialization for UDP/TCP packets |
+| `if-addrs` | Local IPv4 interface & broadcast address detection |
+| UDP | LAN peer & group discovery broadcasts |
+| TCP | Direct & group fan-out messaging |
+| `std::thread` & `mpsc` | Concurrent networking & UI communication |
+| `Arc` / `Mutex` | Thread-safe shared `PeerTable` and `MyGroups` |
 
-### Networking Protocols
+---
 
-#### UDP --- Peer Discovery
+## 🔄 How It Works
 
-TermHinal uses UDP broadcasting to announce its presence to other
-instances on the local network.
+TermHinal follows a **decentralized peer-to-peer architecture**. Every running instance acts as both client and server.
 
--   Broadcasts discovery messages periodically.
--   Listens for announcements from other peers.
--   Identifies peers using their unique IDs.
--   Updates peer IP addresses and last-seen timestamps.
+### Architecture Overview
 
-#### TCP --- Message Transmission
+```text
+  UDP Listener   (udp_tx)       ──┐
+  UDP Ping       (ping_tx)      ──┼──► Event channel (rx) ──► ui::run (main thread)
+  Peer Cleaner   (cleaning_tx)  ──┤                                 │
+  TCP Listener   (tcp_tx)       ──┤                                 │ cmd_tx
+  Command Worker (cmd_event_tx) ──┘                                 ▼
+                                                              cmd_rx ──► _cmd thread
+```
 
-TCP is used for direct communication between discovered peers.
+- **`Event` channel (Background → UI):** `PeerOnline`, `PeerOffline`, `MessageReceived`, `GroupMessageReceived`, `System`.
+- **`UiCommand` channel (UI → Background):** `SetUsername`, `SendMessage`, `JoinGroup`, `LeaveGroup`, `SendGroupMessage`, `Quit`.
+- Networking threads only start **after** a valid username is submitted (or passed via CLI arg).
 
--   Each instance runs a TCP listener.
--   Messages are sent directly to the target peer's IP address.
--   Incoming connections are handled independently.
--   Received messages are displayed in the terminal.
+### Wire Protocol (`src/net/protocol.rs`)
 
-------------------------------------------------------------------------
+- **UDP Discovery (port `8015`):** Broadcast every 3 seconds as single-line JSON:
+  ```json
+  {"id":"1234-999999","username":"alice","groups":["rust#4F9K"]}
+  ```
+- **TCP Messages (port `7878`):** Sent as newline-delimited JSON with a tagged enum:
+  ```json
+  {"type":"Direct","text":"Hey Bob!"}
+  {"type":"Group","group":"rust#4F9K","text":"Hey everyone!"}
+  ```
+- Receivers check membership in `MyGroups` before displaying incoming `Group` messages, and senders fan out group messages directly to every peer in `PeerTable` whose `groups` contains the target code.
 
-## > How It Works
+### Group Codes
 
-TermHinal follows a decentralized peer-to-peer architecture. Every
-running instance acts as both a client and a server. There is no central
-messaging server responsible for handling conversations.
+- Creating a group (e.g. `rust`) generates a unique shareable code like **`rust#4F9K`**.
+- Friends join by selecting **Group Chat → Join with group code** and entering `rust#4F9K`.
+- If the creator leaves, the group keeps working for everyone else (serverless mesh).
 
-### 1. Application Startup
-
-When TermHinal starts:
-
-1.  The user provides a username, either interactively or as a
-    command-line argument.
-2.  The application generates a unique peer ID.
-3.  A shared peer table is initialized.
-4.  Background networking threads are started.
-
-### 2. Peer Discovery
-
-Each instance periodically broadcasts its unique ID and username over
-UDP.
-
-Other instances receive these announcements and add the sender to their
-local peer tables.
-
-### 3. Peer Management
-
-The application tracks discovered peers using a shared `HashMap`.
-
-Each peer entry stores information such as:
-
--   Username
--   IP address
--   Last-seen timestamp
-
-A background cleanup thread periodically checks the peer table and
-removes entries that have not been seen within the configured timeout.
-
-### 4. Sending Messages
-
-When a user executes the `/msg` command:
-
-1.  The application searches the peer table for the specified username.
-2.  It retrieves the corresponding IP address.
-3.  A TCP connection is established with the target peer.
-4.  The message is transmitted over the connection.
-
-### 5. Receiving Messages
-
-Each instance continuously listens for incoming TCP connections. When
-another peer sends a message, the receiving instance processes it and
-displays it in the terminal.
-
-------------------------------------------------------------------------
-
-## 🧵 Multithreaded Architecture
-
-TermHinal uses independent threads for networking operations.
-
-  Thread            Responsibility
-  ----------------- ---------------------------------------
-  UDP Listener      Receives peer discovery announcements
-  UDP Broadcaster   Periodically announces the local peer
-  Peer Cleaner      Removes inactive peers
-  TCP Listener      Accepts incoming message connections
-
-Incoming TCP connections may be handled using additional threads.
-
-### Shared State Management
-
-Multiple threads need access to the same peer table. TermHinal uses:
-
--   `Arc` for shared ownership of the peer table across threads.
--   `Mutex` for synchronized access to shared data.
--   `HashMap` for storing peer information.
-
-This allows different networking components to access and update shared
-peer information safely.
-
-------------------------------------------------------------------------
+---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
 
-You need:
+- Rust and Cargo installed: <https://www.rust-lang.org/tools/install>
+- Two or more devices connected to the same LAN (UDP broadcast & TCP port `7878` allowed through firewalls)
 
--   A computer running an operating system supported by Rust.
--   Rust and Cargo installed.
--   An active local network connection.
--   Network permissions allowing UDP broadcast and TCP communication.
+### Run
 
-### 1. Install Rust
-
-Install Rust using the official instructions:
-
-<https://www.rust-lang.org/tools/install>
-
-Verify the installation:
-
-``` bash
-rustc --version
-cargo --version
-```
-
-### 2. Clone the Repository
-
-``` bash
+```bash
 git clone https://github.com/afsaldigitalart/TermHinal.git
-```
-
-### 3. Navigate to the Project
-
-``` bash
 cd TermHinal
-```
-
-### 4. Run the Application
-
-``` bash
 cargo run
 ```
 
-You can also provide your username as a command-line argument:
+Or skip the username screen by passing your name directly:
 
-``` bash
-cargo run -- afsal
+```bash
+cargo run -- alice
 ```
 
-If no username is supplied, the application can prompt you to enter one.
+---
 
-### 5. Run Multiple Instances
+## ⌨️ Controls & Commands
 
-To test peer discovery and messaging:
+### Navigation
 
-1.  Connect two or more computers to the same LAN.
-2.  Clone and run TermHinal on each computer.
-3.  Choose a different username for each instance.
-4.  Wait for automatic peer discovery.
-5.  Use `/peers` to view discovered users.
-6.  Use `/msg` to send a message to another peer.
+| Screen | Keys |
+| --- | --- |
+| **Username** | Type username · `Enter` Continue · `Esc` / `Ctrl+C` Quit |
+| **Main Menu** | `↑`/`↓` or `Tab` Select · `Enter` Open · `Esc` / `Ctrl+C` Quit |
+| **Direct Chat** | `↑`/`↓` or `Tab` Switch peer · `Enter` Send · `PgUp`/`PgDn` Scroll · `Esc` Menu |
+| **Group Lobby** | `↑`/`↓` or `Tab` Select · `Enter` Open · `c` Create · `j` Join by code · `Esc` Menu |
+| **Group Chat** | `↑`/`↓` or `Tab` Switch group · `Enter` Send · `PgUp`/`PgDn` Scroll · `Esc` Lobby |
 
-------------------------------------------------------------------------
+### Slash Commands
 
-## ⌨️ Available Commands
+| Command | Where | Description |
+| --- | --- | --- |
+| `/help` | Direct / Group | Show available commands and keys |
+| `/clear` | Direct / Group | Clear the current chat view |
+| `/back` | Direct / Group | Go back (`Menu` from DM, `Lobby` from Group) |
+| `/menu` | Direct / Group | Jump directly to the Main Menu |
+| `/leave` | Group Chat | Leave the current group |
+| `/quit` | Direct / Group | Exit TermHinal |
 
-  Command                Description
-  ---------------------- ---------------------------------------
-  `/msg <name> <text>`   Sends a message to the specified peer
-  `/peers`               Lists currently discovered peers
-  `/help`                Displays available commands
-  `/quit`                Exits the application
-
-### Example
-
-**Afsal's terminal:**
-
-``` text
-Choose a username: alice
-> /peers
-bob @ 192.168.1.10
-
-> /msg bob Hello Bob!
-```
-
-**Jhon's terminal:**
-
-``` text
-Choose a username: bob
-alice: Hello Bob!
->
-```
-
-------------------------------------------------------------------------
+---
 
 ## 🌐 Network Configuration
 
-The application uses the following network ports:
-
-  Protocol       Port Purpose
-  ---------- -------- ------------------
-  UDP          `8015` Peer discovery
-  TCP          `7878` Direct messaging
+| Protocol | Port | Purpose |
+| --- | --- | --- |
+| UDP | `8015` | Peer & group discovery broadcasts |
+| TCP | `7878` | Direct & group messaging |
 
 ### Network Requirements
 
--   Devices should be connected to the same local network.
--   UDP broadcast traffic must be permitted by the network.
--   TCP connections on port `7878` must be allowed between peers.
--   Host firewalls must not block the application's network traffic.
--   Client isolation or wireless access-point isolation may prevent peer
-    communication.
+- Devices must be on the same local network without AP/client isolation.
+- UDP broadcast traffic (`8015`) and inbound/outbound TCP (`7878`) must be permitted by host firewalls.
 
-------------------------------------------------------------------------
+---
 
 ## 📂 Project Structure
 
-``` text
+```text
 TermHinal/
-│
 ├── src/
-│   ├── main.rs
-│   │
-│   ├── config.rs
-│   │
+│   ├── main.rs            # Entry point, command loop, thread orchestration, group fan-out
+│   ├── config.rs          # Network ports and UI theme palette
+│   ├── events.rs          # Event enum (background threads -> UI)
+│   ├── ui.rs              # Multi-screen ratatui terminal UI & UiCommand enum
 │   └── net/
-│       ├── mod.rs
-│       ├── discovery.rs
-│       └── tcp.rs
-│
+│       ├── mod.rs         # Networking module exports
+│       ├── protocol.rs    # Serde JSON structs (Discovery, WireMessage)
+│       ├── discovery.rs   # UDP broadcast, listener, peer cleanup, MyGroups
+│       └── tcp.rs         # TCP listener, message framing, send with timeout
 ├── Cargo.toml
 ├── Cargo.lock
 └── .gitignore
 ```
 
-### Module Responsibilities
-
-  -----------------------------------------------------------------------
-  File                                Responsibility
-  ----------------------------------- -----------------------------------
-  `main.rs`                           Application entry point, username
-                                      handling, command processing, and
-                                      thread initialization
-
-  `config.rs`                         Network port configuration
-
-  `net/discovery.rs`                  UDP peer discovery, broadcasting,
-                                      peer tracking, and cleanup
-
-  `net/tcp.rs`                        TCP listener, incoming message
-                                      handling, and message transmission
-
-  `Cargo.toml`                        Project metadata and dependencies
-  -----------------------------------------------------------------------
-
-------------------------------------------------------------------------
+---
 
 ## 📦 Dependencies
 
-TermHinal keeps its external dependencies minimal.
-
-The current external dependency is:
-
-``` toml
+```toml
 [dependencies]
 if-addrs = "0.16.0"
+ratatui = "0.30.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 ```
 
-`if-addrs` is used to retrieve local network interface information and
-determine suitable IPv4 broadcast addresses.
+---
 
-The remaining networking, threading, synchronization, and data
-structures use Rust's standard library.
+## 🔒 Current Limitations & Roadmap
 
-------------------------------------------------------------------------
+The following are planned for future versions:
 
-## 🔒 Current Limitations
+- End-to-end message encryption (keeping group codes & messages private on the LAN).
+- Persistent local storage (SQLite / JSON history & saved joined groups).
+- User authentication / identity verification.
+- Offline message delivery and sync.
+- Internet-based communication / NAT traversal.
 
-TermHinal is an early-stage project. Its current implementation focuses
-on basic LAN peer discovery and direct messaging.
+> **Security note:** Messages and discovery broadcasts are currently sent in plaintext without encryption or authentication. Treat TermHinal as an experimental LAN messaging app, not a secure messaging platform.
 
-The following capabilities are not currently implemented:
-
--   End-to-end message encryption.
--   User authentication and identity verification.
--   Persistent message history.
--   Group conversations.
--   Offline message delivery.
--   Internet-based communication and NAT traversal.
--   Centralized account management.
--   Advanced message delivery and connection status indicators.
-
-> **Security note:** Messages are currently transmitted without
-> application-level encryption or authentication. TermHinal should be
-> treated as an experimental LAN messaging project, not as a secure
-> messaging platform.
-
-
-------------------------------------------------------------------------
-
-## 🎯 Project Goals
-
-TermHinal is also a practical exploration of systems programming and
-computer networking using Rust.
-
-The main learning objectives behind the project include:
-
--   Understanding TCP and UDP communication.
--   Learning how peer-to-peer architectures work.
--   Implementing LAN broadcast-based service discovery.
--   Understanding multithreaded programming.
--   Working with shared state using `Arc` and `Mutex`.
--   Building modular networking components.
--   Exploring how decentralized applications communicate.
-
-------------------------------------------------------------------------
+---
 
 ## 👨‍💻 Author
 
 **Afsal**
 
--   GitHub: [@afsaldigitalart](https://github.com/afsaldigitalart)
--   Project: [TermHinal](https://github.com/afsaldigitalart/TermHinal)
-
+- GitHub: [@afsaldigitalart](https://github.com/afsaldigitalart)
+- Project: [TermHinal](https://github.com/afsaldigitalart/TermHinal)
