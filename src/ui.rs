@@ -73,17 +73,16 @@ struct PeerEntry {
 
 #[derive(Clone)]
 struct GroupEntry {
-    /// Full unique group code sent on the wire (e.g. `rust#4F9K` or a manually joined code).
+    /// Local display name (set when creating a group).
+    name: Option<String>,
+    /// Unique 4-digit numeric group code sent on the wire (e.g. `4829`).
     code: String,
     unread: usize,
 }
 
 impl GroupEntry {
     fn display_name(&self) -> &str {
-        self.code
-            .split_once('#')
-            .map(|(name, _)| name)
-            .unwrap_or(&self.code)
+        self.name.as_deref().unwrap_or(&self.code)
     }
 }
 
@@ -445,19 +444,19 @@ impl App {
         self.select_group_index(next);
     }
 
-    fn open_or_join_group(&mut self, code: String, created: bool) {
+    fn open_or_join_group(&mut self, code: String, name: Option<String>) {
         let idx = if let Some(pos) = self.groups.iter().position(|g| g.code == code) {
             pos
         } else {
+            let notice = match &name {
+                Some(n) => format!("Group \"{n}\" created! Share this code so others can join: {code}"),
+                None => format!("Joined group {code}. Waiting for messages…"),
+            };
             self.groups.push(GroupEntry {
+                name,
                 code: code.clone(),
                 unread: 0,
             });
-            let notice = if created {
-                format!("Group created! Share this code so others can join: {code}")
-            } else {
-                format!("Joined group {code}. Waiting for messages…")
-            };
             self.push_group_msg(&code, MsgKind::System, notice);
             let _ = self.cmd_tx.send(UiCommand::JoinGroup { group: code });
             self.groups.len() - 1
@@ -516,6 +515,7 @@ impl App {
             Event::GroupMessageReceived { group, from, msg } => {
                 if !self.groups.iter().any(|g| g.code == group) {
                     self.groups.push(GroupEntry {
+                        name: None,
                         code: group.clone(),
                         unread: 0,
                     });
@@ -674,8 +674,8 @@ impl App {
                     let name = self.lobby_input.value.trim().to_string();
                     match validate_group_name(&name) {
                         Ok(()) => {
-                            let code = generate_group_code(&name);
-                            self.open_or_join_group(code, true);
+                            let code = generate_group_code();
+                            self.open_or_join_group(code, Some(name));
                         }
                         Err(msg) => {
                             self.lobby_error = Some(msg.to_string());
@@ -698,7 +698,7 @@ impl App {
                     let code = self.lobby_input.value.trim().to_string();
                     match validate_group_code(&code) {
                         Ok(()) => {
-                            self.open_or_join_group(code, false);
+                            self.open_or_join_group(code, None);
                         }
                         Err(msg) => {
                             self.lobby_error = Some(msg.to_string());
@@ -881,31 +881,29 @@ fn validate_group_name(name: &str) -> Result<(), &'static str> {
 }
 
 fn validate_group_code(code: &str) -> Result<(), &'static str> {
-    if code.is_empty() || code.contains(' ') || code.len() > 32 {
-        Err("Enter a valid group code (no spaces).")
+    if code.len() != 4 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        Err("Code must be 4 digits (e.g. 4829).")
     } else {
         Ok(())
     }
 }
 
-/// Generates a short unique code like `rust#4F9K` without any extra dependencies.
-fn generate_group_code(name: &str) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+/// Generates a short 4-digit numeric group code (e.g. `4829`) without any extra dependencies.
+fn generate_group_code() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let mut seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut suffix = String::with_capacity(4);
+    let mut code = String::with_capacity(4);
     for _ in 0..4 {
         seed ^= seed >> 12;
         seed ^= seed << 25;
         seed ^= seed >> 27;
-        let idx = (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) as usize) % ALPHABET.len();
-        suffix.push(ALPHABET[idx] as char);
+        let digit = (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % 10) as u8;
+        code.push((b'0' + digit) as char);
     }
-    let clean_name = name.split('#').next().unwrap_or(name);
-    format!("{clean_name}#{suffix}")
+    code
 }
 
 /// Entry point called from `main.rs` after `ratatui::init()`.
@@ -973,18 +971,18 @@ fn logo_lines(inner_width: u16) -> Vec<Line<'static>> {
     vec![
         Line::from(vec![
             Span::styled("▀█▀ █▀▀ █▀█ █▄ ▄█ ", dim_style),
-            Span::styled("█ █ ", h_style),
-            Span::styled("▀█▀ █▄ █ ▄▀▄ █  ", dim_style),
+            Span::styled("█ █ ▀█▀ ", h_style),
+            Span::styled("█▄ █ ▄▀▄ █  ", dim_style),
         ]),
         Line::from(vec![
             Span::styled(" █  █▀  █▀▄ █ █ █ ", dim_style),
-            Span::styled("█▀█ ", h_style),
-            Span::styled(" █  █ ▀█ █▀█ █  ", dim_style),
+            Span::styled("█▀█  █  ", h_style),
+            Span::styled("█ ▀█ █▀█ █  ", dim_style),
         ]),
         Line::from(vec![
             Span::styled(" █  █▄▄ █ █ █   █ ", dim_style),
-            Span::styled("█ █ ", h_style),
-            Span::styled("▄█▄ █  █ █ █ █▄▄", dim_style),
+            Span::styled("█ █ ▄█▄ ", h_style),
+            Span::styled("█  █ █ █ █▄▄", dim_style),
         ]),
     ]
 }
@@ -1034,7 +1032,7 @@ fn draw_username_screen(frame: &mut Frame, area: Rect, app: &App) {
         input_area,
         " Choose a username ",
         &app.username_input,
-        "e.g. alice",
+        "e.g. afsal",
     );
 
     let hint_text = if let Some(err) = &app.username_error {
@@ -1373,9 +1371,9 @@ fn draw_group_lobby_screen(frame: &mut Frame, area: Rect, app: &App) {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     if is_create {
-                        "We'll generate a unique code you can share on your LAN"
+                        "Name your group — we'll generate a 4-digit join code"
                     } else {
-                        "Enter the exact code shared by your friend"
+                        "Enter the 4-digit code shared by your friend"
                     },
                     Style::default().fg(DIM),
                 )))
@@ -1395,7 +1393,7 @@ fn draw_group_lobby_screen(frame: &mut Frame, area: Rect, app: &App) {
                 if is_create {
                     "e.g. rust"
                 } else {
-                    "e.g. rust#4F9K"
+                    "e.g. 4829"
                 },
             );
 
@@ -1409,7 +1407,7 @@ fn draw_group_lobby_screen(frame: &mut Frame, area: Rect, app: &App) {
                     if is_create {
                         "1–24 chars · no spaces"
                     } else {
-                        "Exact code including #XXXX · no spaces"
+                        "4 digits (0–9)"
                     },
                     Style::default().fg(DIM),
                 ))

@@ -55,8 +55,6 @@ pub fn listener(my_id: String, table: PeerTable, tx: Sender<Event>) {
             };
         if packet.id == my_id {continue;}
 
-        // let id = String::from(parts[0]);
-
         let peer = Peer {
             username: packet.username, 
             ip: src.ip(),
@@ -99,7 +97,9 @@ pub fn ping(id: String, username: String, tx: Sender<Event>, my_groups: MyGroups
         for addr in broadcast_targets() {
             let target = format!("{addr}:{UDP_PORT}");
             if let Err(e) = socket.send_to(packet_sending.as_bytes(), &target){
-                tx.send(Event::System { text: format!("Error Pinging: {e}") });
+                if tx.send(Event::System { text: format!("Error pinging {target}: {e}") }).is_err() {
+                    return;
+                }
             }
         }
         thread::sleep(Duration::from_secs(3));

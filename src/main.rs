@@ -89,34 +89,33 @@ fn main() {
                 }
 
                 UiCommand::LeaveGroup { group } => {
-                    // TODO (Step 2): Remove `group` from `my_groups`.
                     my_groups.lock().unwrap().remove(&group);
                 }
                 UiCommand::SendGroupMessage { group, text } => {
-                let targets: Vec<std::net::IpAddr> = {
-                let map = peers.lock().unwrap();
-                map.values()
-                    .filter(|p| p.groups.contains(&group))
-                    .map(|p| p.ip)
-                    .collect()
-};
-
-                for ip in targets {
-                    let wire = WireMessage::Group {
-                        group: group.clone(),
-                        text: text.clone(),
+                    let targets: Vec<std::net::IpAddr> = {
+                        let map = peers.lock().unwrap();
+                        map.values()
+                            .filter(|p| p.groups.contains(&group))
+                            .map(|p| p.ip)
+                            .collect()
                     };
-                    let err_tx = cmd_event_tx.clone();
 
-                    thread::spawn(move || {
-                        if let Err(e) = tcp::send_message(ip, &wire) {
-                            let _ = err_tx.send(Event::System {
-                                text: format!("Group send to {ip} failed: {e}"),
-                            });
-                        }
-                    });
+                    for ip in targets {
+                        let wire = WireMessage::Group {
+                            group: group.clone(),
+                            text: text.clone(),
+                        };
+                        let err_tx = cmd_event_tx.clone();
+
+                        thread::spawn(move || {
+                            if let Err(e) = tcp::send_message(ip, &wire) {
+                                let _ = err_tx.send(Event::System {
+                                    text: format!("Group send to {ip} failed: {e}"),
+                                });
+                            }
+                        });
+                    }
                 }
-            }
 
                 UiCommand::Quit => break,
             }

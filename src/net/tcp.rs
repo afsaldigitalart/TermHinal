@@ -27,7 +27,11 @@ pub fn tcp_listener(table: PeerTable, tx: Sender<Event>, my_groups: MyGroups){
 
                 thread::spawn(move || client_handle(stream, p_table, c_tx, c_groups));
             }     
-            Err(e)=> eprintln!("[tcp] accept error: {e}"),     
+            Err(e) => {
+                let _ = tx.send(Event::System {
+                    text: format!("TCP accept error: {e}"),
+                });
+            }
         }
     }
 }
