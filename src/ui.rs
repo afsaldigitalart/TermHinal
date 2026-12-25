@@ -15,10 +15,12 @@ use ratatui::{
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SIDEBAR_WIDTH: u16 = 24;
 const MENU_ITEMS: usize = 3; // Direct Chat, Group Chat, Quit
+const TYPING_THROTTLE: Duration = Duration::from_secs(2);
+const TYPING_TTL: Duration = Duration::from_secs(4);
 
 /// Commands sent FROM the UI TO your logic in `main.rs`.
 pub enum UiCommand {
@@ -32,6 +34,12 @@ pub enum UiCommand {
     LeaveGroup { group: String },
     /// User pressed Enter inside a Group Chat.
     SendGroupMessage { group: String, text: String },
+    /// Throttled typing indicator (`to_ip` for Direct Chat, `group` for Group Chat).
+    Typing {
+        to_ip: Option<IpAddr>,
+        group: Option<String>,
+        active: bool,
+    },
     /// User exited (`Esc` on Menu, `Ctrl+C`, or `/quit`).
     Quit,
 }
@@ -232,6 +240,10 @@ struct App {
     group_conversations: HashMap<String, Vec<ChatMessage>>,
     selected_group: usize,
     group_input: TextInput,
+    // Typing indicators
+    last_typing_sent: Option<Instant>,
+    dm_typing: HashMap<String, Instant>,
+    group_typing: HashMap<String, HashMap<String, Instant>>,
     // Shared scroll offset (lines scrolled UP from bottom)
     scroll_from_bottom: usize,
     should_quit: bool,
@@ -283,6 +295,9 @@ impl App {
             group_conversations: HashMap::new(),
             selected_group: 0,
             group_input: TextInput::new(),
+            last_typing_sent: None,
+            dm_typing: HashMap::new(),
+            group_typing: HashMap::new(),
             scroll_from_bottom: 0,
             should_quit: false,
             cmd_tx,
@@ -477,10 +492,15 @@ impl App {
             }
             Event::PeerOffline { name } => {
                 self.peers.retain(|p| p.name != name);
+                self.dm_typing.remove(&name);
+                for members in self.group_typing.values_mut() {
+                    members.remove(&name);
+                }
                 self.push_dm(&name, MsgKind::System, format!("{name} went offline."));
                 self.select_peer_index(self.selected_peer);
             }
             Event::MessageReceived { from, msg } => {
+                self.dm_typing.remove(&from);
                 let is_known = self.peers.iter().any(|p| p.name == from);
                 if is_known {
                     self.push_dm(&from, MsgKind::Peer(from.clone()), msg);
@@ -501,6 +521,9 @@ impl App {
                 }
             }
             Event::GroupMessageReceived { group, from, msg } => {
+                if let Some(members) = self.group_typing.get_mut(&group) {
+                    members.remove(&from);
+                }
                 if !self.groups.iter().any(|g| g.code == group) {
                     self.groups.push(GroupEntry {
                         name: None,
@@ -514,6 +537,30 @@ impl App {
                 if !viewing {
                     if let Some(entry) = self.groups.iter_mut().find(|g| g.code == group) {
                         entry.unread += 1;
+                    }
+                }
+            }
+            Event::PeerTyping {
+                from,
+                group,
+                active,
+            } => {
+                let deadline = Instant::now() + TYPING_TTL;
+                match group {
+                    None => {
+                        if active {
+                            self.dm_typing.insert(from, deadline);
+                        } else {
+                            self.dm_typing.remove(&from);
+                        }
+                    }
+                    Some(code) => {
+                        let members = self.group_typing.entry(code).or_default();
+                        if active {
+                            members.insert(from, deadline);
+                        } else {
+                            members.remove(&from);
+                        }
                     }
                 }
             }
@@ -715,14 +762,88 @@ impl App {
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(6);
             }
             _ => {
-                self.chat_input.handle_edit_key(key);
+                if self.chat_input.handle_edit_key(key) {
+                    self.maybe_send_dm_typing();
+                }
             }
+        }
+    }
+
+    fn maybe_send_dm_typing(&mut self) {
+        if self.chat_input.value.starts_with('/') {
+            return;
+        }
+        let now = Instant::now();
+        let ready = self
+            .last_typing_sent
+            .is_none_or(|t| now.duration_since(t) >= TYPING_THROTTLE);
+        if !ready {
+            return;
+        }
+        if let Some(ip) = self.active_peer().map(|p| p.ip) {
+            self.last_typing_sent = Some(now);
+            let _ = self.cmd_tx.send(UiCommand::Typing {
+                to_ip: Some(ip),
+                group: None,
+                active: true,
+            });
+        }
+    }
+
+    fn maybe_send_group_typing(&mut self) {
+        if self.group_input.value.starts_with('/') {
+            return;
+        }
+        let now = Instant::now();
+        let ready = self
+            .last_typing_sent
+            .is_none_or(|t| now.duration_since(t) >= TYPING_THROTTLE);
+        if !ready {
+            return;
+        }
+        if let Some(code) = self.active_group_code().map(str::to_string) {
+            self.last_typing_sent = Some(now);
+            let _ = self.cmd_tx.send(UiCommand::Typing {
+                to_ip: None,
+                group: Some(code),
+                active: true,
+            });
+        }
+    }
+
+    fn active_dm_typing_label(&self) -> Option<String> {
+        let name = self.active_peer_name()?;
+        let deadline = self.dm_typing.get(name)?;
+        if Instant::now() < *deadline {
+            Some(format!(" {name} is typing…"))
+        } else {
+            None
+        }
+    }
+
+    fn active_group_typing_label(&self) -> Option<String> {
+        let code = self.active_group_code()?;
+        let members = self.group_typing.get(code)?;
+        let now = Instant::now();
+        let mut names: Vec<&str> = members
+            .iter()
+            .filter(|(_, until)| now < **until)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        names.sort_unstable();
+        match names.as_slice() {
+            [] => None,
+            [a] => Some(format!(" {a} is typing…")),
+            [a, b] => Some(format!(" {a} and {b} are typing…")),
+            [a, b, c] => Some(format!(" {a}, {b}, {c} are typing…")),
+            _ => Some(" Many people are typing…".to_string()),
         }
     }
 
     fn handle_chat_submit(&mut self) {
         let raw = self.chat_input.take_trimmed();
         self.scroll_from_bottom = 0;
+        self.last_typing_sent = None;
 
         if raw.is_empty() {
             return;
@@ -757,6 +878,11 @@ impl App {
 
         if let Some(peer) = self.active_peer().cloned() {
             self.push_dm(&peer.name, MsgKind::Me, raw.clone());
+            let _ = self.cmd_tx.send(UiCommand::Typing {
+                to_ip: Some(peer.ip),
+                group: None,
+                active: false,
+            });
             let _ = self.cmd_tx.send(UiCommand::SendMessage {
                 to: peer.name,
                 ip: peer.ip,
@@ -784,7 +910,9 @@ impl App {
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(6);
             }
             _ => {
-                self.group_input.handle_edit_key(key);
+                if self.group_input.handle_edit_key(key) {
+                    self.maybe_send_group_typing();
+                }
             }
         }
     }
@@ -792,6 +920,7 @@ impl App {
     fn handle_group_submit(&mut self) {
         let raw = self.group_input.take_trimmed();
         self.scroll_from_bottom = 0;
+        self.last_typing_sent = None;
 
         if raw.is_empty() {
             return;
@@ -844,6 +973,11 @@ impl App {
 
         if let Some(code) = self.active_group_code().map(str::to_string) {
             self.push_group_msg(&code, MsgKind::Me, raw.clone());
+            let _ = self.cmd_tx.send(UiCommand::Typing {
+                to_ip: None,
+                group: Some(code.clone()),
+                active: false,
+            });
             let _ = self.cmd_tx.send(UiCommand::SendGroupMessage {
                 group: code,
                 text: raw,
@@ -1437,8 +1571,12 @@ fn draw_direct_chat_screen(frame: &mut Frame, area: Rect, app: &App) {
 
     draw_peer_sidebar(frame, sidebar_area, app);
 
-    let [chat_area, input_area] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main_area);
+    let [chat_area, typing_area, input_area] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(main_area);
 
     let title = if let Some(peer) = app.active_peer() {
         format!(" {} · {} ", peer.name, peer.ip)
@@ -1454,6 +1592,15 @@ fn draw_direct_chat_screen(frame: &mut Frame, area: Rect, app: &App) {
         app.system_log.as_slice()
     };
     draw_chat_panel(frame, chat_area, &title, messages, app.scroll_from_bottom);
+    if let Some(label) = app.active_dm_typing_label() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                label,
+                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+            )),
+            typing_area,
+        );
+    }
 
     let prompt_label = if let Some(peer) = app.active_peer() {
         format!(" Message {} ", peer.name)
@@ -1485,8 +1632,12 @@ fn draw_group_chat_screen(frame: &mut Frame, area: Rect, app: &App) {
 
     draw_group_sidebar(frame, sidebar_area, app);
 
-    let [chat_area, input_area] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main_area);
+    let [chat_area, typing_area, input_area] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(main_area);
 
     let title = if let Some(group) = app.active_group() {
         format!(" # {} · code: {} ", group.display_name(), group.code)
@@ -1502,6 +1653,15 @@ fn draw_group_chat_screen(frame: &mut Frame, area: Rect, app: &App) {
         &[]
     };
     draw_chat_panel(frame, chat_area, &title, messages, app.scroll_from_bottom);
+    if let Some(label) = app.active_group_typing_label() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                label,
+                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+            )),
+            typing_area,
+        );
+    }
 
     let prompt_label = if let Some(group) = app.active_group() {
         format!(" Message #{} ", group.display_name())

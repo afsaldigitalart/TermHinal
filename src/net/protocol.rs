@@ -11,5 +11,14 @@ pub struct Discovery{
 #[serde(tag="type")]
 pub enum WireMessage {
     Direct{text: String},
-    Group {group:String, text: String},
+
+    Group {
+        group:String,
+        text: String
+    },
+
+    Typing {
+        group: Option<String>,
+        active: bool,
+    }
 }

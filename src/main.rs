@@ -123,6 +123,32 @@ fn main() {
                     }
                 }
 
+                UiCommand::Typing { to_ip, group, active } => {
+                    let targets: Vec<std::net::IpAddr> = if let Some(ip) = to_ip {
+                        vec![ip]
+                    } else if let Some(ref g) = group {
+                        let map = peers.lock().unwrap();
+                        map.values()
+                            .filter(|p| p.groups.contains(g))
+                            .map(|p| p.ip)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    for ip in targets {
+                        let wire = WireMessage::Typing {
+                            group: group.clone(),
+                            active,
+                        };
+                        let send_identity = identity.clone();
+
+                        thread::spawn(move || {
+                            let _ = tcp::send_message(ip, &wire, &send_identity);
+                        });
+                    }
+                }
+
                 UiCommand::Quit => break,
             }
         }

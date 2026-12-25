@@ -80,8 +80,19 @@ pub fn client_handle(mut stream: TcpStream, table: PeerTable, tx: Sender<Event>,
                 }
                 let _ =  tx.send(Event::GroupMessageReceived {group, from: name.clone(), msg: text } );
             }
-        }
 
+            WireMessage::Typing { group, active } => {
+                let allowed = match &group {
+                    Some(g) => my_groups.lock().unwrap().contains(g),
+                    None=> true                    
+                };
+
+                if !allowed {continue;}
+
+                let _ = tx.send(Event::PeerTyping { from: name.clone(), group, active });
+            }
+
+        }
     }
 }
 

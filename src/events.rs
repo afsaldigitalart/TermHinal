@@ -7,5 +7,6 @@ pub enum Event {
     MessageReceived { from: String, msg: String },
     System { text: String },
     GroupMessageReceived {group: String,from: String, msg: String},
+    PeerTyping {from: String, group: Option<String>, active: bool}
 }
 
