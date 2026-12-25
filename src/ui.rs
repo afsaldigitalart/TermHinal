@@ -1,15 +1,3 @@
-//! Complete `ratatui` terminal UI for TermHinal:
-//!   1. `Username`   — centered username prompt (skipped if valid CLI arg passed)
-//!   2. `Menu`       — centered main menu (Direct Chat, Group Chat, Quit)
-//!   3. `DirectChat` — peer sidebar + chat log + message input
-//!   4. `GroupLobby` — your groups + Create group (auto code) + Join by code
-//!   5. `GroupChat`  — joined groups sidebar + group chat log + message input
-//!
-//! You do NOT need to edit this file to wire up networking.
-//! It communicates with `main.rs` through two simple channels:
-//!   - IN:  `rx: Receiver<Event>`       (from `src/events.rs`)
-//!   - OUT: `cmd_tx: Sender<UiCommand>` (defined below)
-
 use crate::config::{ACCENT, BORDER, DIM, TEXT};
 use crate::events::Event;
 

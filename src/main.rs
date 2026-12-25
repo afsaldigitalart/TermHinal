@@ -2,6 +2,7 @@ mod net;
 pub mod config;
 mod events;
 mod ui;
+mod encryption;
 
 
 use events::Event;
@@ -17,12 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::net::discovery::MyGroups;
 use crate::net::tcp;
 use crate::net::protocol::WireMessage;
-
+use crate::encryption::session::Identity;
 
 fn main() {
 
     
     let peers: PeerTable = Arc::new(Mutex::new(HashMap::new()));
+    let identity = Arc::new(Identity::generate().expect("Failed to generate Identity!"));
 
     let my_groups: MyGroups = Arc::new(Mutex::new(HashSet::new()));
     let initial_username = std::env::args().nth(1);
@@ -61,22 +63,25 @@ fn main() {
 
                     let ping_group = my_groups.clone();
                     let tcp_listener_group = my_groups.clone();
-                
+
+                    let tcp_identity = identity.clone();
+                    
                     thread::spawn(move || listener(listener_id, listener_peer, udp_tx));
                     thread::spawn(move || ping(ping_id, username, ping_tx, ping_group));
                     thread::spawn(move || cleaning(cleaning_peer, cleaning_tx));
-                    thread::spawn(move || tcp_listener(tcp_peer, tcp_tx, tcp_listener_group));
+                    thread::spawn(move || tcp_listener(tcp_peer, tcp_tx, tcp_listener_group, tcp_identity));
                 
                 }
                 UiCommand::SendMessage { to, ip, text } => {
                     
                     let err_tx = cmd_event_tx.clone();
+                    let send_identity = identity.clone();
 
                     thread::spawn(move || {
 
                         let wire = WireMessage::Direct { text };
 
-                        if let Err(e) = tcp::send_message(ip, &wire) {
+                        if let Err(e) = tcp::send_message(ip, &wire, &send_identity) {
                             let _ = err_tx.send(Event::System { 
                                 text: format!("Error sending to {to}: {e}")
                              });
@@ -106,9 +111,10 @@ fn main() {
                             text: text.clone(),
                         };
                         let err_tx = cmd_event_tx.clone();
+                        let send_identity = identity.clone();
 
                         thread::spawn(move || {
-                            if let Err(e) = tcp::send_message(ip, &wire) {
+                            if let Err(e) = tcp::send_message(ip, &wire, &send_identity) {
                                 let _ = err_tx.send(Event::System {
                                     text: format!("Group send to {ip} failed: {e}"),
                                 });
